@@ -1,3 +1,4 @@
+import { Moon, Sun } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { PublicAppSettings, SubjectWorkspace, SyllabusTopic } from '../shared/types';
 import { api, forgetSubject, getCachedSubjects, rememberSubjects } from './api';
@@ -26,6 +27,21 @@ export default function App() {
   const [newDesc, setNewDesc] = useState('');
   const [error, setError] = useState('');
   const [hideGuide, setHideGuide] = useState(false);
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    if (typeof window === 'undefined') return 'light';
+    const saved = window.localStorage.getItem('studycopilot:theme');
+    if (saved === 'light' || saved === 'dark') return saved;
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  });
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      window.localStorage.setItem('studycopilot:theme', theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
 
   useEffect(() => {
     Promise.all([api.getSettings(), api.listSubjects()])
@@ -213,14 +229,26 @@ export default function App() {
             </button>
           </nav>
 
-          <button
-            type="button"
-            className="status-mono"
-            onClick={() => setShowSettings(true)}
-          >
-            <span className={`status-dot ${isConnected ? '' : 'warn'}`} aria-hidden="true" />
-            {isConnected ? 'Gemini connected' : 'Key missing'}
-          </button>
+          <div className="row">
+            <button
+              type="button"
+              className="status-mono"
+              onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+              aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+              title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+            >
+              {theme === 'dark' ? <Sun size={14} aria-hidden="true" /> : <Moon size={14} aria-hidden="true" />}
+              {theme === 'dark' ? 'Light' : 'Dark'}
+            </button>
+            <button
+              type="button"
+              className="status-mono"
+              onClick={() => setShowSettings(true)}
+            >
+              <span className={`status-dot ${isConnected ? '' : 'warn'}`} aria-hidden="true" />
+              {isConnected ? 'Gemini connected' : 'Key missing'}
+            </button>
+          </div>
         </div>
       </header>
 

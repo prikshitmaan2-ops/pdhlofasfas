@@ -15,12 +15,19 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme='light']) {
     --bg: #101822;
     --sheet: #1A2535;
     --ink: #F1EBDC;
     --muted: #9AA6B8;
   }
+}
+
+:root[data-theme='dark'] {
+  --bg: #101822;
+  --sheet: #1A2535;
+  --ink: #F1EBDC;
+  --muted: #9AA6B8;
 }
 
 *,
