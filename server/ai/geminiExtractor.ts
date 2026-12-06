@@ -518,6 +518,24 @@ export async function extractMaterialWithGemini(params: {
   };
 }
 
+export async function extractMetadataOnly(params: {
+  category: MaterialCategory;
+  fileName: string;
+  totalPages: number;
+  fullText: string;
+}): Promise<NonNullable<UploadedMaterial['extractedStructure']>> {
+  const settings = await getSettings();
+  const geminiKeys = getGeminiApiKeys(settings);
+  return extractMetadataWithGemini({
+    apiKeys: geminiKeys,
+    primaryModel: settings.geminiModel,
+    category: params.category,
+    fileName: params.fileName,
+    totalPages: params.totalPages,
+    fullText: params.fullText,
+  });
+}
+
 export async function testGeminiConnection(): Promise<{
   ok: boolean;
   model: string;

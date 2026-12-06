@@ -2,7 +2,10 @@ import { Router } from 'express';
 import multer from 'multer';
 import { v4 as uuid } from 'uuid';
 import { MaterialCategory, SubjectWorkspace, TestQuestionType } from '../../shared/types.js';
-import { extractMaterialWithGemini } from '../ai/geminiExtractor.js';
+import {
+  extractMaterialWithGemini,
+  extractMetadataOnly,
+} from '../ai/geminiExtractor.js';
 import {
   analyzePastPapersWithOpenAI,
   analyzeSyllabusCoverageWithOpenAI,
@@ -216,25 +219,40 @@ subjectsRouter.post('/:id/materials/text', async (req, res) => {
     const category = (req.body?.category as MaterialCategory) || 'notes';
     const title = String(req.body?.title || `${category}-pasted.txt`).trim();
     const rawText = String(req.body?.text || '').trim();
+    const preExtracted = Boolean(req.body?.preExtracted);
+    const mimeType = String(req.body?.mimeType || 'text/plain');
+    const sizeBytes = Number(req.body?.sizeBytes) || Buffer.byteLength(rawText, 'utf-8');
+    const totalPages = Math.max(1, Number(req.body?.totalPages) || 1);
+
     if (!rawText) {
       res.status(400).json({ error: 'Text content is required.' });
       return;
     }
 
     const materialId = uuid();
-    const extraction = await extractMaterialWithGemini({
-      category,
-      fileName: title,
-      mimeType: 'text/plain',
-      rawText,
-    });
+    const extraction = preExtracted
+      ? {
+          extractedText: rawText,
+          extractedStructure: await extractMetadataOnly({
+            category,
+            fileName: title,
+            totalPages,
+            fullText: rawText,
+          }),
+        }
+      : await extractMaterialWithGemini({
+          category,
+          fileName: title,
+          mimeType: 'text/plain',
+          rawText,
+        });
 
     subject.materials.push({
       id: materialId,
       category,
       fileName: title,
-      mimeType: 'text/plain',
-      sizeBytes: Buffer.byteLength(rawText, 'utf-8'),
+      mimeType,
+      sizeBytes,
       uploadedAt: new Date().toISOString(),
       extractedBy: 'gemini',
       extractedText: extraction.extractedText,
@@ -242,7 +260,7 @@ subjectsRouter.post('/:id/materials/text', async (req, res) => {
     });
 
     await saveSubject(subject);
-    res.json({ subject });
+    res.json({ subject, materialId });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
   }

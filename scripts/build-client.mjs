@@ -42,6 +42,11 @@ const buildOptions = {
 };
 
 await writeHtml();
+await fs.mkdir(path.join(distDir, 'assets'), { recursive: true });
+await fs.copyFile(
+  path.resolve(process.cwd(), 'node_modules/pdfjs-dist/build/pdf.worker.min.mjs'),
+  path.join(distDir, 'assets/pdf.worker.min.mjs')
+);
 
 if (isWatch) {
   const ctx = await esbuild.context(buildOptions);

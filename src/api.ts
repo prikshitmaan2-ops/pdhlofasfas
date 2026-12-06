@@ -19,6 +19,78 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   return data as T;
 }
 
+const MAX_UPLOAD_CHUNK_BYTES = 3.2 * 1024 * 1024;
+
+async function canvasToBlobUnderLimit(
+  canvas: HTMLCanvasElement,
+  maxBytes: number
+): Promise<Blob> {
+  for (const quality of [0.84, 0.7, 0.55, 0.4]) {
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, 'image/jpeg', quality)
+    );
+    if (blob && (blob.size <= maxBytes || quality === 0.4)) return blob;
+  }
+  throw new Error('Failed to compress page image below upload limit.');
+}
+
+async function compressImageFile(file: File, maxBytes: number): Promise<Blob> {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 1800 / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas unavailable for image compression.');
+  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  return canvasToBlobUnderLimit(canvas, maxBytes);
+}
+
+async function tryExtractDigitalPdfInBrowser(srcBytes: ArrayBuffer) {
+  const pdfjsLib = await import('pdfjs-dist');
+  pdfjsLib.GlobalWorkerOptions.workerSrc = '/assets/pdf.worker.min.mjs';
+  const doc = await pdfjsLib.getDocument({ data: new Uint8Array(srcBytes.slice(0)) }).promise;
+  const pageTexts: string[] = [];
+  let totalChars = 0;
+
+  for (let p = 1; p <= doc.numPages; p++) {
+    const page = await doc.getPage(p);
+    const tc = await page.getTextContent();
+    const strings = tc.items
+      .map((item) => ('str' in item ? item.str : ''))
+      .filter(Boolean);
+    const pageText = strings.join(' ').replace(/[ \t]{2,}/g, ' ').trim();
+    pageTexts.push(pageText);
+    totalChars += pageText.length;
+  }
+
+  return {
+    doc,
+    totalPages: doc.numPages,
+    pageTexts,
+    avgCharsPerPage: doc.numPages > 0 ? totalChars / doc.numPages : 0,
+  };
+}
+
+async function renderPdfPageAsJpegBlob(
+  pdfjsDoc: Awaited<ReturnType<typeof tryExtractDigitalPdfInBrowser>>['doc'],
+  pageNum: number,
+  maxBytes: number
+): Promise<Blob> {
+  const page = await pdfjsDoc.getPage(pageNum);
+  const baseViewport = page.getViewport({ scale: 1 });
+  const scale = Math.min(2, 1600 / Math.max(baseViewport.width, 1));
+  const viewport = page.getViewport({ scale });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(viewport.width));
+  canvas.height = Math.max(1, Math.round(viewport.height));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas unavailable for PDF page rendering.');
+  await page.render({ canvas, canvasContext: ctx, viewport }).promise;
+  return canvasToBlobUnderLimit(canvas, maxBytes);
+}
+
 export const api = {
   getSettings: () => request<PublicAppSettings>('/api/settings'),
   saveSettings: (payload: {
@@ -51,34 +123,105 @@ export const api = {
     request<{ ok: boolean }>(`/api/subjects/${id}`, { method: 'DELETE' }),
 
   uploadFiles: async (subjectId: string, category: MaterialCategory, files: File[]) => {
-    const MAX_CHUNK_BYTES = 3.2 * 1024 * 1024;
     let lastRes: { subject: SubjectWorkspace; addedCount: number; materialId?: string } | null = null;
 
-    for (const file of files) {
-      const isLargePdf =
-        file.size > MAX_CHUNK_BYTES &&
-        (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'));
-
-      if (!isLargePdf) {
+    const uploadPart = async (
+      partBlob: Blob,
+      partName: string,
+      originalName: string,
+      targetMaterialId: string | undefined
+    ): Promise<string | undefined> => {
+      if (!targetMaterialId) {
         const form = new FormData();
         form.append('category', category);
-        form.append('files', file);
+        form.append('files', partBlob, originalName);
         lastRes = await request<{ subject: SubjectWorkspace; addedCount: number; materialId?: string }>(
           `/api/subjects/${subjectId}/materials/upload`,
           { method: 'POST', body: form }
         );
+        return lastRes.materialId;
+      }
+      const form = new FormData();
+      form.append('file', partBlob, partName);
+      const appendRes = await request<{ subject: SubjectWorkspace; materialId: string }>(
+        `/api/subjects/${subjectId}/materials/${targetMaterialId}/append-upload`,
+        { method: 'POST', body: form }
+      );
+      lastRes = { subject: appendRes.subject, addedCount: 1, materialId: appendRes.materialId };
+      return appendRes.materialId;
+    };
+
+    for (const file of files) {
+      const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+      const isImage = file.type.startsWith('image/');
+
+      if (file.size <= MAX_UPLOAD_CHUNK_BYTES) {
+        await uploadPart(file, file.name, file.name, undefined);
         continue;
       }
 
-      // Split large PDFs in-browser so serverless limits (e.g., Vercel 4.5MB) never block big textbooks
-      const { PDFDocument } = await import('pdf-lib');
+      if (isImage) {
+        const compressed = await compressImageFile(file, MAX_UPLOAD_CHUNK_BYTES);
+        await uploadPart(compressed, file.name.replace(/\.[^.]+$/, '.jpg'), file.name, undefined);
+        continue;
+      }
+
+      if (!isPdf) {
+        throw new Error(
+          `"${file.name}" is ${(file.size / 1024 / 1024).toFixed(1)} MB, which exceeds the 3.2 MB upload chunk limit.`
+        );
+      }
+
+      // 1. Try fast client-side text extraction for large digital PDFs (avoids 4.5MB serverless limits even with huge cover images)
       const srcBytes = await file.arrayBuffer();
+      let pdfjsParsed: Awaited<ReturnType<typeof tryExtractDigitalPdfInBrowser>> | null = null;
+      try {
+        pdfjsParsed = await tryExtractDigitalPdfInBrowser(srcBytes);
+        if (pdfjsParsed.totalPages > 0 && pdfjsParsed.avgCharsPerPage >= 100) {
+          const sections: string[] = [];
+          for (let i = 0; i < pdfjsParsed.totalPages; i += 10) {
+            const end = Math.min(pdfjsParsed.totalPages, i + 10);
+            const body = pdfjsParsed.pageTexts
+              .slice(i, end)
+              .map((t, offset) => `### Page ${i + offset + 1}\n${t}`)
+              .join('\n\n');
+            sections.push(`## Pages ${i + 1}-${end} of ${pdfjsParsed.totalPages}\n\n${body}`);
+          }
+          const fullText = sections.join('\n\n---\n\n');
+          if (new Blob([fullText]).size <= MAX_UPLOAD_CHUNK_BYTES) {
+            const res = await request<{ subject: SubjectWorkspace; materialId?: string }>(
+              `/api/subjects/${subjectId}/materials/text`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  category,
+                  title: file.name,
+                  text: fullText,
+                  preExtracted: true,
+                  mimeType: 'application/pdf',
+                  sizeBytes: file.size,
+                  totalPages: pdfjsParsed.totalPages,
+                }),
+              }
+            );
+            lastRes = { subject: res.subject, addedCount: 1, materialId: res.materialId };
+            continue;
+          }
+        }
+      } catch {
+        // Fall through to pdf-lib chunking if browser text extraction fails
+      }
+
+      // 2. Scanned / oversized PDFs: split with pdf-lib and compress any single oversized page to JPEG
+      const { PDFDocument } = await import('pdf-lib');
       const srcDoc = await PDFDocument.load(srcBytes, { ignoreEncryption: true });
       const totalPages = srcDoc.getPageCount();
 
-      const chunks: Uint8Array[] = [];
+      type UploadChunk = { blob: Blob; partName: string };
+      const chunks: UploadChunk[] = [];
       let start = 0;
-      let pagesPerChunk = 30;
+      const pagesPerChunk = 30;
       while (start < totalPages) {
         let count = Math.min(pagesPerChunk, totalPages - start);
         let chunkBytes: Uint8Array;
@@ -88,34 +231,35 @@ export const api = {
           const copied = await chunkPdf.copyPages(srcDoc, indices);
           for (const page of copied) chunkPdf.addPage(page);
           chunkBytes = await chunkPdf.save();
-          if (chunkBytes.byteLength <= MAX_CHUNK_BYTES || count === 1) break;
+          if (chunkBytes.byteLength <= MAX_UPLOAD_CHUNK_BYTES || count === 1) break;
           count = Math.max(1, Math.floor(count / 2));
         }
-        chunks.push(chunkBytes);
+
+        if (chunkBytes.byteLength > MAX_UPLOAD_CHUNK_BYTES && pdfjsParsed) {
+          // Single page (e.g., 4.9MB cover image) exceeded 3.2MB -> rasterize page cleanly to JPEG
+          const jpgBlob = await renderPdfPageAsJpegBlob(
+            pdfjsParsed.doc,
+            start + 1,
+            MAX_UPLOAD_CHUNK_BYTES
+          );
+          chunks.push({ blob: jpgBlob, partName: `${file.name}.page${start + 1}.jpg` });
+        } else {
+          chunks.push({
+            blob: new Blob([new Uint8Array(chunkBytes)], { type: 'application/pdf' }),
+            partName: `${file.name}.part${chunks.length + 1}.pdf`,
+          });
+        }
         start += count;
       }
 
       let targetMaterialId: string | undefined;
       for (let i = 0; i < chunks.length; i++) {
-        const blob = new Blob([new Uint8Array(chunks[i])], { type: 'application/pdf' });
-        if (i === 0) {
-          const form = new FormData();
-          form.append('category', category);
-          form.append('files', blob, file.name);
-          lastRes = await request<{ subject: SubjectWorkspace; addedCount: number; materialId?: string }>(
-            `/api/subjects/${subjectId}/materials/upload`,
-            { method: 'POST', body: form }
-          );
-          targetMaterialId = lastRes.materialId;
-        } else if (targetMaterialId) {
-          const form = new FormData();
-          form.append('file', blob, `${file.name}.part${i + 1}.pdf`);
-          const appendRes = await request<{ subject: SubjectWorkspace; materialId: string }>(
-            `/api/subjects/${subjectId}/materials/${targetMaterialId}/append-upload`,
-            { method: 'POST', body: form }
-          );
-          lastRes = { subject: appendRes.subject, addedCount: 1, materialId: appendRes.materialId };
-        }
+        targetMaterialId = await uploadPart(
+          chunks[i].blob,
+          chunks[i].partName,
+          i === 0 && chunks[i].blob.type === 'image/jpeg' ? `${file.name}.jpg` : file.name,
+          targetMaterialId
+        );
       }
     }
 
