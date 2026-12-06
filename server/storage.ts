@@ -114,9 +114,11 @@ function collectEnvKeys(prefix: string): string[] {
   const rawList: Array<string | undefined> = [
     process.env[`${prefix}_API_KEYS`],
     process.env[`${prefix}_API_KEY`],
+    process.env[`${prefix}_API`],
   ];
   for (let i = 1; i <= 6; i++) {
     rawList.push(process.env[`${prefix}_API_KEY_${i}`]);
+    rawList.push(process.env[`${prefix}_API_${i}`]);
   }
   return Array.from(new Set(rawList.flatMap((v) => parseApiKeyList(v))));
 }
