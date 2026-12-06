@@ -518,6 +518,74 @@ export async function extractMaterialWithGemini(params: {
   };
 }
 
+export function detectMaterialCategory(params: {
+  fileName: string;
+  extractedText: string;
+  requestedCategory: MaterialCategory;
+}): { category: MaterialCategory; reason?: string } {
+  const name = params.fileName.toLowerCase();
+  const text = params.extractedText || '';
+  const sample = text.slice(0, 25000).toLowerCase();
+  const len = text.length;
+
+  const hasSyllabusName = /\b(syllabus|curriculum|course[\s_-]*outline|scheme[\s_-]*of[\s_-]*studies)\b/.test(name);
+  const hasPastPaperName =
+    /\b(pyq|past[\s_-]*paper|question[\s_-]*paper|sample[\s_-]*paper|mid[\s_-]*sem|end[\s_-]*sem|exam[\s_-]*paper)\b/.test(
+      name
+    );
+  const hasNotesName = /\b(notes|lesson|lecture|chapter|module|book|textbook|handout|slides)\b/.test(name);
+
+  // Content signals
+  const syllabusHeadingHits = (
+    sample.match(/\b(unit\s*[ivx0-9]+|module\s*[ivx0-9]+|learning\s*outcomes?|course\s*objectives?|suggested\s*readings?|recommended\s*books?|contact\s*hours?|\(\d+\s*hours?\))\b/g) ||
+    []
+  ).length;
+  const examQuestionHits = (
+    sample.match(/\b(max\.?\s*marks|time\s*:\s*\d|attempt\s+any|all\s+questions\s+carry|\(\d+\s*marks?\)|\[\d+\s*marks?\]|section\s*[a-c]\b|q\.?\s*1\b|q\.?\s*2\b)\b/g) ||
+    []
+  ).length;
+
+  // 1. Huge file (>35k chars) cannot realistically be a syllabus or a single question paper -> Notes
+  if (len > 35000 && params.requestedCategory === 'syllabus' && !hasSyllabusName) {
+    return {
+      category: 'notes',
+      reason: `"${params.fileName}" is a full textbook/notes document (${Math.round(len / 1000)}k chars), so it was automatically filed under Notes instead of Syllabus.`,
+    };
+  }
+
+  // 2. Strong past paper match
+  if ((hasPastPaperName || examQuestionHits >= 3) && len < 60000 && !hasNotesName) {
+    if (params.requestedCategory !== 'past_paper') {
+      return {
+        category: 'past_paper',
+        reason: `"${params.fileName}" looks like an exam question paper, so it was automatically filed under Past Paper.`,
+      };
+    }
+    return { category: 'past_paper' };
+  }
+
+  // 3. Strong syllabus match (explicit filename or compact structured outline)
+  if ((hasSyllabusName && len < 45000) || (syllabusHeadingHits >= 4 && len < 22000 && !hasNotesName)) {
+    if (params.requestedCategory !== 'syllabus') {
+      return {
+        category: 'syllabus',
+        reason: `"${params.fileName}" looks like a course syllabus, so it was automatically filed under Syllabus.`,
+      };
+    }
+    return { category: 'syllabus' };
+  }
+
+  // 4. Compact document tagged as syllabus that is actually short lecture notes
+  if (hasNotesName && !hasSyllabusName && params.requestedCategory === 'syllabus') {
+    return {
+      category: 'notes',
+      reason: `"${params.fileName}" looks like lecture notes, so it was automatically filed under Notes.`,
+    };
+  }
+
+  return { category: params.requestedCategory };
+}
+
 export async function extractMetadataOnly(params: {
   category: MaterialCategory;
   fileName: string;

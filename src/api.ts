@@ -215,7 +215,13 @@ export const api = {
     request<{ ok: boolean }>(`/api/subjects/${id}`, { method: 'DELETE' }),
 
   uploadFiles: async (subjectId: string, category: MaterialCategory, files: File[]) => {
-    let lastRes: { subject: SubjectWorkspace; addedCount: number; materialId?: string } | null = null;
+    let lastRes: {
+      subject: SubjectWorkspace;
+      addedCount: number;
+      materialId?: string;
+      notice?: string;
+    } | null = null;
+    const notices: string[] = [];
 
     const uploadPart = async (
       partBlob: Blob,
@@ -227,10 +233,13 @@ export const api = {
         const form = new FormData();
         form.append('category', category);
         form.append('files', partBlob, originalName);
-        lastRes = await request<{ subject: SubjectWorkspace; addedCount: number; materialId?: string }>(
-          `/api/subjects/${subjectId}/materials/upload`,
-          { method: 'POST', body: form }
-        );
+        lastRes = await request<{
+          subject: SubjectWorkspace;
+          addedCount: number;
+          materialId?: string;
+          notice?: string;
+        }>(`/api/subjects/${subjectId}/materials/upload`, { method: 'POST', body: form });
+        if (lastRes.notice) notices.push(lastRes.notice);
         return lastRes.materialId;
       }
       const form = new FormData();
@@ -281,7 +290,11 @@ export const api = {
           }
           const fullText = sections.join('\n\n---\n\n');
           if (new Blob([fullText]).size <= MAX_UPLOAD_CHUNK_BYTES) {
-            const res = await request<{ subject: SubjectWorkspace; materialId?: string }>(
+            const res = await request<{
+              subject: SubjectWorkspace;
+              materialId?: string;
+              notice?: string;
+            }>(
               `/api/subjects/${subjectId}/materials/text`,
               {
                 method: 'POST',
@@ -297,6 +310,7 @@ export const api = {
                 }),
               }
             );
+            if (res.notice) notices.push(res.notice);
             lastRes = { subject: res.subject, addedCount: 1, materialId: res.materialId };
             continue;
           }
@@ -358,15 +372,31 @@ export const api = {
     if (!lastRes) {
       throw new Error('No files uploaded.');
     }
-    return lastRes;
+    return {
+      ...lastRes,
+      ...(notices.length > 0 ? { notice: Array.from(new Set(notices)).join(' ') } : {}),
+    };
   },
 
   addTextMaterial: (subjectId: string, category: MaterialCategory, title: string, text: string) =>
-    request<{ subject: SubjectWorkspace }>(`/api/subjects/${subjectId}/materials/text`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ category, title, text }),
-    }),
+    request<{ subject: SubjectWorkspace; notice?: string }>(
+      `/api/subjects/${subjectId}/materials/text`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ category, title, text }),
+      }
+    ),
+
+  updateMaterialCategory: (subjectId: string, materialId: string, category: MaterialCategory) =>
+    request<{ subject: SubjectWorkspace }>(
+      `/api/subjects/${subjectId}/materials/${materialId}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ category }),
+      }
+    ),
 
   deleteMaterial: (subjectId: string, materialId: string) =>
     request<{ subject: SubjectWorkspace }>(

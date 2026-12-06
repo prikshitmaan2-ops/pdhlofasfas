@@ -3,6 +3,7 @@ import multer from 'multer';
 import { v4 as uuid } from 'uuid';
 import { MaterialCategory, SubjectWorkspace, TestQuestionType } from '../../shared/types.js';
 import {
+  detectMaterialCategory,
   extractMaterialWithGemini,
   extractMetadataOnly,
 } from '../ai/geminiExtractor.js';
@@ -134,6 +135,7 @@ subjectsRouter.post('/:id/materials/upload', upload.array('files', 10), async (r
     }
 
     const added = [];
+    const notices: string[] = [];
     for (const file of files) {
       const materialId = uuid();
       await saveUploadedFile(subject.id, materialId, file.originalname, file.buffer);
@@ -144,9 +146,16 @@ subjectsRouter.post('/:id/materials/upload', upload.array('files', 10), async (r
         buffer: file.buffer,
       });
 
+      const detected = detectMaterialCategory({
+        fileName: file.originalname,
+        extractedText: extraction.extractedText,
+        requestedCategory: category,
+      });
+      if (detected.reason) notices.push(detected.reason);
+
       const material = {
         id: materialId,
-        category,
+        category: detected.category,
         fileName: file.originalname,
         mimeType: file.mimetype || 'application/octet-stream',
         sizeBytes: file.size,
@@ -160,7 +169,12 @@ subjectsRouter.post('/:id/materials/upload', upload.array('files', 10), async (r
     }
 
     await saveSubject(subject);
-    res.json({ subject, addedCount: added.length, materialId: added[added.length - 1]?.id });
+    res.json({
+      subject,
+      addedCount: added.length,
+      materialId: added[added.length - 1]?.id,
+      ...(notices.length > 0 ? { notice: notices.join(' ') } : {}),
+    });
   } catch (err) {
     res.status(500).json({ error: toUserFacingError(err, 'Unable to process this file right now. Please try again.') });
   }
@@ -269,9 +283,15 @@ subjectsRouter.post('/:id/materials/text', async (req, res) => {
           rawText,
         });
 
+    const detected = detectMaterialCategory({
+      fileName: title,
+      extractedText: extraction.extractedText,
+      requestedCategory: category,
+    });
+
     subject.materials.push({
       id: materialId,
-      category,
+      category: detected.category,
       fileName: title,
       mimeType,
       sizeBytes,
@@ -282,7 +302,35 @@ subjectsRouter.post('/:id/materials/text', async (req, res) => {
     });
 
     await saveSubject(subject);
-    res.json({ subject, materialId });
+    res.json({
+      subject,
+      materialId,
+      ...(detected.reason ? { notice: detected.reason } : {}),
+    });
+  } catch (err) {
+    res.status(500).json({ error: toUserFacingError(err) });
+  }
+});
+
+subjectsRouter.patch('/:id/materials/:materialId', async (req, res) => {
+  try {
+    const subject = await getSubject(paramStr(req.params.id));
+    if (!subject) {
+      res.status(404).json({ error: 'Subject not found.' });
+      return;
+    }
+    const materialId = paramStr(req.params.materialId);
+    const material = subject.materials.find((m) => m.id === materialId);
+    if (!material) {
+      res.status(404).json({ error: 'Material not found.' });
+      return;
+    }
+    const nextCategory = req.body?.category as MaterialCategory | undefined;
+    if (nextCategory === 'syllabus' || nextCategory === 'notes' || nextCategory === 'past_paper') {
+      material.category = nextCategory;
+    }
+    await saveSubject(subject);
+    res.json({ subject, material });
   } catch (err) {
     res.status(500).json({ error: toUserFacingError(err) });
   }

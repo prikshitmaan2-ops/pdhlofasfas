@@ -16,6 +16,27 @@ const CATEGORY_LABELS: Record<MaterialCategory, string> = {
   past_paper: 'Past Paper',
 };
 
+const CATEGORY_HINTS: Record<MaterialCategory, string> = {
+  syllabus: 'Unit list / course outline (optional)',
+  notes: 'Textbooks, slides, PDFs, handwritten pages',
+  past_paper: 'Previous year exam question papers',
+};
+
+function guessCategoryFromFiles(selected: File[]): MaterialCategory | null {
+  if (selected.length === 0) return null;
+  const guesses = new Set<MaterialCategory>();
+  for (const f of selected) {
+    const n = f.name.toLowerCase();
+    if (/\b(syllabus|curriculum|outline)\b/.test(n)) guesses.add('syllabus');
+    else if (/\b(pyq|past[\s_-]*paper|question[\s_-]*paper|sample[\s_-]*paper|exam[\s_-]*paper)\b/.test(n)) {
+      guesses.add('past_paper');
+    } else if (/\b(notes|lesson|lecture|chapter|module|book|textbook|handout|slides)\b/.test(n) || f.size > 2 * 1024 * 1024) {
+      guesses.add('notes');
+    }
+  }
+  return guesses.size === 1 ? Array.from(guesses)[0] : null;
+}
+
 const toRoman = (n: number) => {
   const map: Array<[number, string]> = [
     [10, 'X'],
@@ -43,15 +64,31 @@ export function MaterialsTab({ subject, onSubjectUpdate, onNextStep, onError }: 
   const [uploading, setUploading] = useState(false);
   const [reextractingId, setReextractingId] = useState<string | null>(null);
   const [previewMaterial, setPreviewMaterial] = useState<UploadedMaterial | null>(null);
+  const [notice, setNotice] = useState('');
+
+  function handleFilesSelected(picked: File[]) {
+    setFiles(picked);
+    const guessed = guessCategoryFromFiles(picked);
+    if (guessed && guessed !== category) {
+      setCategory(guessed);
+      setNotice(
+        `Auto-selected "${CATEGORY_LABELS[guessed]}" based on your file name/size. Switch above if needed.`
+      );
+    } else {
+      setNotice('');
+    }
+  }
 
   async function handleFileUpload(e?: React.FormEvent) {
     e?.preventDefault();
     if (files.length === 0) return;
     setUploading(true);
+    setNotice('');
     try {
       const res = await api.uploadFiles(subject.id, category, files);
       onSubjectUpdate(res.subject);
       setFiles([]);
+      if (res.notice) setNotice(res.notice);
     } catch (err) {
       onError((err as Error).message);
     } finally {
@@ -63,6 +100,7 @@ export function MaterialsTab({ subject, onSubjectUpdate, onNextStep, onError }: 
     e?.preventDefault();
     if (!pasteText.trim()) return;
     setUploading(true);
+    setNotice('');
     try {
       const res = await api.addTextMaterial(
         subject.id,
@@ -73,10 +111,20 @@ export function MaterialsTab({ subject, onSubjectUpdate, onNextStep, onError }: 
       onSubjectUpdate(res.subject);
       setPasteTitle('');
       setPasteText('');
+      if (res.notice) setNotice(res.notice);
     } catch (err) {
       onError((err as Error).message);
     } finally {
       setUploading(false);
+    }
+  }
+
+  async function handleChangeCategory(materialId: string, nextCat: MaterialCategory) {
+    try {
+      const res = await api.updateMaterialCategory(subject.id, materialId, nextCat);
+      onSubjectUpdate(res.subject);
+    } catch (err) {
+      onError((err as Error).message);
     }
   }
 
@@ -139,7 +187,22 @@ export function MaterialsTab({ subject, onSubjectUpdate, onNextStep, onError }: 
               </button>
             ))}
           </div>
+          <p className="muted" style={{ margin: '0.55rem 0 0', fontSize: '0.86rem' }}>
+            <strong>{CATEGORY_LABELS[category]}:</strong> {CATEGORY_HINTS[category]} — don&apos;t worry if you mis-pick, StudyCopilot auto-checks and lets you change it below.
+          </p>
         </div>
+
+        {notice && (
+          <div className="guide-strip" role="status" style={{ marginBottom: '1rem' }}>
+            <div className="row">
+              <span className="mark-tag hl">AUTO-CHECK</span>
+              <span style={{ fontSize: '0.9rem' }}>{notice}</span>
+            </div>
+            <button type="button" className="stamp" onClick={() => setNotice('')}>
+              OK
+            </button>
+          </div>
+        )}
 
         <div className="q">
           <div className="q-head">
@@ -157,7 +220,7 @@ export function MaterialsTab({ subject, onSubjectUpdate, onNextStep, onError }: 
                 type="file"
                 multiple
                 accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.md"
-                onChange={(e) => setFiles(Array.from(e.target.files || []))}
+                onChange={(e) => handleFilesSelected(Array.from(e.target.files || []))}
               />
             </label>
             {files.length > 0 && (
@@ -223,6 +286,17 @@ export function MaterialsTab({ subject, onSubjectUpdate, onNextStep, onError }: 
                     </div>
                   </div>
                   <div className="row">
+                    <select
+                      aria-label={`Document type for ${m.fileName}`}
+                      className="exam-select"
+                      style={{ width: 'auto', padding: '0.25rem 0.5rem', fontSize: '0.78rem' }}
+                      value={m.category}
+                      onChange={(e) => handleChangeCategory(m.id, e.target.value as MaterialCategory)}
+                    >
+                      <option value="syllabus">Syllabus</option>
+                      <option value="notes">Notes</option>
+                      <option value="past_paper">Past Paper</option>
+                    </select>
                     <button type="button" className="stamp" onClick={() => setPreviewMaterial(m)}>
                       Inspect
                     </button>
