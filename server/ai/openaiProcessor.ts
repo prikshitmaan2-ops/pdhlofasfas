@@ -1,0 +1,1166 @@
+import OpenAI from 'openai';
+import { v4 as uuid } from 'uuid';
+import {
+  CustomTest,
+  ExtractedFormula,
+  Flashcard,
+  NotesFollowUp,
+  PastPaperAnalysis,
+  StudyFigure,
+  SubjectWorkspace,
+  SubtopicNote,
+  SyllabusTopic,
+  TestQuestionType,
+  TopicStudyNotes,
+  TutorMessage,
+  TutorSession,
+} from '../../shared/types.js';
+import { getSettings, saveSettings } from '../storage.js';
+import {
+  getErrorMessage,
+  isPermanentModelError,
+  isRecoverableModelError,
+  parseAiJson,
+  PROVIDER_FALLBACK_MODELS,
+  runGeminiWithFallback,
+  uniqueModels,
+} from './modelFallback.js';
+
+function parseJsonSafely<T>(raw: string): T {
+  return parseAiJson<T>(raw);
+}
+
+async function getOpenAICompatClient() {
+  const settings = await getSettings();
+  const provider = settings.generationProvider;
+  const apiKey =
+    provider === 'ollama' ? settings.generationApiKey || 'ollama' : settings.generationApiKey;
+  if (!apiKey && provider !== 'ollama') {
+    throw new Error(
+      `API key for "${provider}" is missing. Open API Keys & Models to enter it or switch to Gemini (Free Tier).`
+    );
+  }
+  const client = new OpenAI({
+    apiKey,
+    ...(settings.generationBaseUrl ? { baseURL: settings.generationBaseUrl } : {}),
+  });
+  return { client, model: settings.generationModel, provider };
+}
+
+async function runOpenAICompatWithFallback<T>(
+  run: (client: OpenAI, model: string) => Promise<T>
+): Promise<{ result: T; usedModel: string; switchedFrom?: string }> {
+  const settings = await getSettings();
+  const { client, model: primaryModel, provider } = await getOpenAICompatClient();
+  const candidates = uniqueModels(primaryModel, PROVIDER_FALLBACK_MODELS[provider] || []);
+  let lastError: unknown;
+  let primaryWasPermanent = false;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const model = candidates[i];
+    try {
+      const result = await run(client, model);
+      if (i > 0) {
+        console.warn(`[AutoFallback] ${provider} switched from "${primaryModel}" -> "${model}"`);
+        if (primaryWasPermanent) {
+          await saveSettings({ generationModel: model }).catch(() => {});
+        }
+      }
+      return {
+        result,
+        usedModel: model,
+        ...(i > 0 ? { switchedFrom: primaryModel } : {}),
+      };
+    } catch (err) {
+      lastError = err;
+      if (i === 0) primaryWasPermanent = isPermanentModelError(err);
+      const canRetry = isRecoverableModelError(err) && i < candidates.length - 1;
+      console.warn(`[AutoFallback] ${provider} model "${model}" failed: ${getErrorMessage(err)}`);
+      if (!canRetry) break;
+    }
+  }
+
+  throw lastError;
+}
+
+async function getContextBudget(defaultChars: number): Promise<number> {
+  const settings = await getSettings();
+  return settings.generationProvider === 'gemini' ? Math.max(defaultChars, 450000) : defaultChars;
+}
+
+async function generateJson<T>(
+  systemPrompt: string,
+  userPrompt: string,
+  validate?: (parsed: T) => void
+): Promise<T> {
+  const settings = await getSettings();
+
+  if (settings.generationProvider === 'gemini') {
+    if (!settings.geminiApiKey) {
+      throw new Error('Gemini API key is missing. Add GEMINI_API_KEY in Settings or .env.');
+    }
+    const { result: parsed } = await runGeminiWithFallback({
+      apiKey: settings.geminiApiKey,
+      primaryModel: settings.generationModel || settings.geminiModel,
+      role: 'generation',
+      timeoutMs: 120_000,
+      run: async (ai, model) => {
+        const response = await ai.models.generateContent({
+          model,
+          contents: userPrompt,
+          config: {
+            systemInstruction: systemPrompt,
+            responseMimeType: 'application/json',
+            temperature: 0.2,
+            maxOutputTokens: 16384,
+          },
+        });
+        const data = parseJsonSafely<T>(response.text || '{}');
+        if (validate) validate(data);
+        return data;
+      },
+    });
+    return parsed;
+  }
+
+  try {
+    const { result: parsed } = await runOpenAICompatWithFallback(async (client, model) => {
+      const completion = await client.chat.completions.create({
+        model,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+      });
+      const data = parseJsonSafely<T>(completion.choices[0]?.message?.content || '{}');
+      if (validate) validate(data);
+      return data;
+    });
+    return parsed;
+  } catch (err) {
+    if (settings.geminiApiKey) {
+      console.warn(
+        `[AutoFallback] ${settings.generationProvider} failed (${getErrorMessage(err)}); falling back to Gemini.`
+      );
+      const { result: parsed } = await runGeminiWithFallback({
+        apiKey: settings.geminiApiKey,
+        primaryModel: settings.geminiModel,
+        role: 'generation',
+        timeoutMs: 120_000,
+        run: async (ai, model) => {
+          const response = await ai.models.generateContent({
+            model,
+            contents: userPrompt,
+            config: {
+              systemInstruction: systemPrompt,
+              responseMimeType: 'application/json',
+              temperature: 0.2,
+              maxOutputTokens: 16384,
+            },
+          });
+          const data = parseJsonSafely<T>(response.text || '{}');
+          if (validate) validate(data);
+          return data;
+        },
+      });
+      return parsed;
+    }
+    throw err;
+  }
+}
+
+async function generateChat(
+  systemPrompt: string,
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>
+): Promise<string> {
+  const settings = await getSettings();
+
+  if (settings.generationProvider === 'gemini') {
+    if (!settings.geminiApiKey) {
+      throw new Error('Gemini API key is missing. Add GEMINI_API_KEY in Settings or .env.');
+    }
+    const { result: response } = await runGeminiWithFallback({
+      apiKey: settings.geminiApiKey,
+      primaryModel: settings.generationModel || settings.geminiModel,
+      role: 'generation',
+      run: (ai, model) =>
+        ai.models.generateContent({
+          model,
+          contents: messages.map((m) => ({
+            role: m.role === 'assistant' ? 'model' : 'user',
+            parts: [{ text: m.content }],
+          })),
+          config: {
+            systemInstruction: systemPrompt,
+            temperature: 0.4,
+          },
+        }),
+    });
+    return response.text?.trim() || 'Let us continue.';
+  }
+
+  try {
+    const { result: completion } = await runOpenAICompatWithFallback((client, model) =>
+      client.chat.completions.create({
+        model,
+        messages: [{ role: 'system', content: systemPrompt }, ...messages],
+      })
+    );
+    return completion.choices[0]?.message?.content?.trim() || 'Let us continue.';
+  } catch (err) {
+    if (settings.geminiApiKey) {
+      console.warn(
+        `[AutoFallback] ${settings.generationProvider} chat failed (${getErrorMessage(err)}); falling back to Gemini.`
+      );
+      const { result: response } = await runGeminiWithFallback({
+        apiKey: settings.geminiApiKey,
+        primaryModel: settings.geminiModel,
+        role: 'generation',
+        run: (ai, model) =>
+          ai.models.generateContent({
+            model,
+            contents: messages.map((m) => ({
+              role: m.role === 'assistant' ? 'model' : 'user',
+              parts: [{ text: m.content }],
+            })),
+            config: {
+              systemInstruction: systemPrompt,
+              temperature: 0.4,
+            },
+          }),
+      });
+      return response.text?.trim() || 'Let us continue.';
+    }
+    throw err;
+  }
+}
+
+function collectMaterialText(
+  subject: SubjectWorkspace,
+  category: 'syllabus' | 'notes' | 'past_paper',
+  maxChars = 65000
+): string {
+  const items = subject.materials.filter((m) => m.category === category);
+  if (items.length === 0) return '';
+  let combined = '';
+  for (const item of items) {
+    const block = `\n=== ${item.fileName} ===\n${item.extractedText}\n`;
+    if (combined.length + block.length > maxChars) {
+      const remaining = Math.max(0, maxChars - combined.length);
+      combined += block.slice(0, remaining) + '\n[...truncated for context budget...]\n';
+      break;
+    }
+    combined += block;
+  }
+  return combined.trim();
+}
+
+function filterNotesForTopics(subject: SubjectWorkspace, topics: string[], maxChars = 65000): string {
+  const notes = subject.materials.filter((m) => m.category === 'notes');
+  if (notes.length === 0) return '';
+  if (topics.length === 0) return collectMaterialText(subject, 'notes', maxChars);
+
+  const keywords = Array.from(
+    new Set(
+      topics
+        .flatMap((t) => [t.toLowerCase(), ...t.toLowerCase().split(/[^a-z0-9]+/)])
+        .filter((w) => w.length >= 3)
+    )
+  );
+
+  // Split large extracted PDFs into page/section chunks so later lessons (e.g. pages 120-200) are found!
+  const chunks: Array<{ fileName: string; text: string; score: number; order: number }> = [];
+  let order = 0;
+
+  for (const n of notes) {
+    const rawParts = n.extractedText.split(/\n(?=## Pages \d+-\d+)/g);
+    for (const part of rawParts) {
+      const subParts =
+        part.length > 10000
+          ? part.match(/[\s\S]{1,8000}(?:\n|$)/g) || [part]
+          : [part];
+      for (const sp of subParts) {
+        const lower = sp.toLowerCase();
+        const phraseBonus = topics.reduce(
+          (acc, t) => (lower.includes(t.toLowerCase()) ? acc + 5 : acc),
+          0
+        );
+        const wordHits = keywords.reduce((acc, w) => (lower.includes(w) ? acc + 1 : acc), 0);
+        chunks.push({
+          fileName: n.fileName,
+          text: sp,
+          score: phraseBonus + wordHits,
+          order: order++,
+        });
+      }
+    }
+  }
+
+  chunks.sort((a, b) => b.score - a.score || a.order - b.order);
+
+  const picked: typeof chunks = [];
+  let total = 0;
+  for (const c of chunks) {
+    const blockLen = c.text.length + c.fileName.length + 16;
+    if (total + blockLen > maxChars) {
+      if (picked.length === 0) {
+        picked.push({ ...c, text: c.text.slice(0, maxChars - 50) });
+      }
+      break;
+    }
+    picked.push(c);
+    total += blockLen;
+  }
+
+  // Restore original document reading order for coherence
+  picked.sort((a, b) => a.order - b.order);
+  return picked.map((c) => `\n=== ${c.fileName} ===\n${c.text}`).join('\n').trim();
+}
+
+export async function analyzeSyllabusCoverageWithOpenAI(subject: SubjectWorkspace): Promise<SyllabusTopic[]> {
+  const notesBudget = await getContextBudget(65000);
+  const syllabusText = collectMaterialText(subject, 'syllabus', 45000);
+  const notesText = collectMaterialText(subject, 'notes', notesBudget);
+
+  if (!syllabusText && !notesText) {
+    throw new Error('Upload at least a syllabus or notes first so we can map topic coverage.');
+  }
+
+  const existingMastered = new Map(subject.syllabusTopics.map((t) => [t.title.toLowerCase(), t.userMastered]));
+
+  const result = await generateJson<{
+    topics?: Array<{
+      unit?: string;
+      title?: string;
+      subtopics?: string[];
+      coverageStatus?: 'covered' | 'partial' | 'not_covered';
+      confidenceScore?: number;
+      evidenceFromNotes?: string;
+      missingGaps?: string;
+    }>;
+  }>(
+    `You are an expert academic curriculum analyst.
+Compare the ENTIRE course SYLLABUS against ALL pages of the student's uploaded NOTES.
+Return JSON: { "topics": [ { "unit": string, "title": string, "subtopics": string[], "coverageStatus": "covered"|"partial"|"not_covered", "confidenceScore": 0-100, "evidenceFromNotes": string, "missingGaps": string } ] }.
+CRITICAL RULES:
+1. List EVERY distinct unit/topic from the syllabus.
+2. Break comma-separated or semicolon-separated syllabus items into granular individual strings in "subtopics" (do NOT lump 5-7 distinct concepts into a single long string).
+3. Check the ENTIRE uploaded notes text from start to end before marking coverageStatus; cite specific page numbers/sections in "evidenceFromNotes" and list any uncovered subtopics in "missingGaps".
+4. If no explicit syllabus was uploaded, infer a clean granular syllabus from the notes.`,
+    `SYLLABUS:\n${syllabusText || '(No separate syllabus uploaded — infer syllabus structure from notes)'}\n\nNOTES:\n${notesText || '(No notes uploaded yet — mark topics as not_covered)'}`
+  );
+
+  return (result.topics || []).map((t) => {
+    const title = t.title?.trim() || 'Untitled Topic';
+    const status =
+      t.coverageStatus === 'covered' || t.coverageStatus === 'partial' || t.coverageStatus === 'not_covered'
+        ? t.coverageStatus
+        : 'not_covered';
+    return {
+      id: uuid(),
+      unit: t.unit?.trim() || 'General',
+      title,
+      subtopics: Array.isArray(t.subtopics) ? t.subtopics : [],
+      coverageStatus: status,
+      confidenceScore: Math.max(0, Math.min(100, Number(t.confidenceScore ?? 0))),
+      evidenceFromNotes: t.evidenceFromNotes?.trim() || '',
+      missingGaps: t.missingGaps?.trim() || '',
+      userMastered: existingMastered.get(title.toLowerCase()) ?? false,
+    };
+  });
+}
+
+const FORMULA_BOILERPLATE = new Set([
+  'frac', 'sum', 'int', 'prod', 'sqrt', 'left', 'right', 'text', 'mathrm', 'mathbf', 'operatorname',
+  'textit', 'mathsf', 'times', 'cdot', 'dots', 'ldots', 'cdots', 'exp', 'log', 'ln', 'max', 'min',
+  'approx', 'propto', 'le', 'ge', 'neq', 'implies', 'iff', 'and', 'or', 'for', 'the', 'of', 'in', 'at',
+  'to', 'from', 'if', 'else', 'bar', 'hat', 'tilde', 'vec', 'tag', 'begin', 'end', 'aligned', 'cases',
+  'pm', 'mp', 'model', 'only', 'total', 'observations', 'adjusted', 'expected', 'cost',
+]);
+
+function normalizeTextForFormulaMatch(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/\\(?:hat|bar|tilde|vec)\{([^}]+)\}/g, '$1')
+    .replace(/\\(?:text|mathrm|mathbf|operatorname|textit|mathsf)\{([^}]*)\}/g, ' $1 ')
+    .replace(/\\left|\\right/g, ' ')
+    .replace(
+      /\\(?:beta|alpha|chi|mu|sigma|pi|theta|varepsilon|epsilon|lambda|delta|gamma|rho)\b/gi,
+      (m) => ` ${m.slice(1).toLowerCase()} `
+    )
+    .replace(/β/g, ' beta ')
+    .replace(/α/g, ' alpha ')
+    .replace(/χ/g, ' chi ')
+    .replace(/μ/g, ' mu ')
+    .replace(/σ/g, ' sigma ')
+    .replace(/π/g, ' pi ')
+    .replace(/θ/g, ' theta ')
+    .replace(/ε/g, ' epsilon ')
+    .replace(/λ/g, ' lambda ')
+    .replace(/Δ/g, ' delta ')
+    .replace(/∑|Σ/g, ' sum ')
+    .replace(/\b([a-z]{1,2})\s+([0-9ijknt])\b/g, '$1$2')
+    .replace(/([a-z]+)_\{?([a-z0-9-]+)\}?/g, '$1$2')
+    .replace(/[^a-z0-9=<>+\-*/^]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function hasWholeToken(haystack: string, token: string): boolean {
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`).test(haystack);
+}
+
+function stripSumBounds(latex: string): string {
+  return latex.replace(/\\(?:sum|prod|int|lim)(?:_\{[^{}]*\}|_[A-Za-z0-9])?(?:\^\{[^{}]*\}|\^[A-Za-z0-9])?/g, ' ');
+}
+
+function extractDistinctiveRhsTokens(latex: string): string[] {
+  const rhs = latex.includes('=') ? latex.split('=').slice(1).join('=') : latex;
+  const withoutBounds = stripSumBounds(rhs);
+  const prepped = withoutBounds
+    .replace(/\\(?:hat|bar|tilde|vec|text|mathrm|mathbf|operatorname)\{([^}]*)\}/g, ' $1 ')
+    .replace(/([A-Za-z]+)_\{([^{}]+)\}/g, (_m, a, b) => `${a}${b.replace(/[^A-Za-z0-9]/g, '')}`)
+    .replace(/([A-Za-z]+)_([A-Za-z0-9])/g, '$1$2')
+    .replace(/\\[a-zA-Z]+/g, (m) => ` ${m.slice(1)} `);
+
+  const parts = prepped.toLowerCase().match(/[a-z][a-z0-9]*/g) || [];
+  const filtered = parts.filter((t) => !FORMULA_BOILERPLATE.has(t));
+  const multi = Array.from(new Set(filtered.filter((t) => t.length >= 2)));
+  if (multi.length >= 2) return multi;
+  return Array.from(new Set(filtered));
+}
+
+export function isFormulaGroundedInText(
+  formula: { name?: string; latex?: string },
+  sourceText: string
+): boolean {
+  const latex = (formula.latex || '').trim();
+  if (!latex) return false;
+
+  // Reject prose sentences disguised inside LaTeX blocks (e.g. "IS(Y,r) \text{ and } LM(Y,r) \text{ intersect at } ...")
+  const noText = latex.replace(/\\(?:text|mathrm|mathbf|operatorname|textit)\{[^{}]*\}/g, ' ').trim();
+  const hasMathRelOrOp = /[=<>]|\\(?:approx|propto|le|ge|pm|frac|sum|int|prod|sqrt)/.test(noText);
+  if (!hasMathRelOrOp) return false;
+  const textWords = [...latex.matchAll(/\\(?:text|mathrm)\{([^{}]*)\}/g)]
+    .map((m) => m[1])
+    .join(' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean).length;
+  const hasRel = /[=<>]|\\(?:approx|propto|le|ge|pm)/.test(noText);
+  if (!hasRel && textWords >= 4) return false;
+
+  if (!sourceText.trim()) return false;
+  const normText = normalizeTextForFormulaMatch(sourceText);
+  const tokens = extractDistinctiveRhsTokens(latex);
+  if (tokens.length === 0) return hasRel;
+
+  const tokenMatches = (tok: string): boolean => {
+    if (hasWholeToken(normText, tok)) return true;
+    if (/^(beta|alpha|theta|gamma|lambda|sigma|pi)/.test(tok)) {
+      const bare = tok.replace(/^(beta|alpha|theta|gamma|lambda|sigma|pi)/, (m) => m[0]);
+      if (hasWholeToken(normText, bare) || hasWholeToken(normText, tok.replace(/[0-9]+$/, ''))) return true;
+    }
+    if (/^r[a-z0-9]$/.test(tok)) return hasWholeToken(normText, 'r2') || hasWholeToken(normText, 'r');
+    if (tok === 'ssr') return hasWholeToken(normText, 'rss') || hasWholeToken(normText, 'sse');
+    if (tok === 'sse' || tok === 'ssep') return hasWholeToken(normText, 'rss') || hasWholeToken(normText, 'sse');
+    if (tok === 'tss') return hasWholeToken(normText, 'sst');
+    if (tok === 'sst') return hasWholeToken(normText, 'tss');
+    if (tok === 'mpc') return hasWholeToken(normText, 'c') || hasWholeToken(normText, 'b');
+    if (tok === 'mps') return hasWholeToken(normText, 's');
+    if (tok === 'interceptonly' || tok === 'fullmodel') {
+      return hasWholeToken(normText, 'intercept') && hasWholeToken(normText, 'full');
+    }
+    if (tok.startsWith('xi') || tok.startsWith('yi') || tok.startsWith('pi')) {
+      return hasWholeToken(normText, tok[0]);
+    }
+    if (tok === 'varepsiloni' || tok === 'varepsilon') return hasWholeToken(normText, 'e') || hasWholeToken(normText, 'epsilon');
+    if (tok === 'betap') return hasWholeToken(normText, 'beta') || hasWholeToken(normText, 'b');
+    return false;
+  };
+
+  const matched = tokens.filter(tokenMatches);
+  const minRequired = tokens.length <= 2 ? tokens.length : Math.ceil(tokens.length * 0.65);
+  return matched.length >= minRequired;
+}
+
+export async function consolidateFormulasWithOpenAI(subject: SubjectWorkspace): Promise<ExtractedFormula[]> {
+  const rawExtractedFormulas = subject.materials.flatMap((m) =>
+    (m.extractedStructure?.formulas || []).map((f) => ({ ...f, sourceDocId: m.id, sourceFile: m.fileName }))
+  );
+  const notesBudget = await getContextBudget(55000);
+  const notesText = collectMaterialText(subject, 'notes', notesBudget);
+
+  if (rawExtractedFormulas.length === 0 && !notesText) {
+    throw new Error('Upload notes first so formulas can be extracted and consolidated.');
+  }
+
+  const result = await generateJson<{
+    formulas?: Array<{
+      name?: string;
+      latex?: string;
+      variables?: string;
+      whenToUse?: string;
+      topic?: string;
+    }>;
+  }>(
+    `You are a mathematical and scientific formula curator.
+Given raw formulas extracted by Gemini and the subject's uploaded notes text, extract and deduplicate ONLY the formulas, equations, and identities whose full algebraic equation EXPLICITLY appears in readable form in NOTES CONTEXT.
+STRICT RULE:
+- NEVER invent, fabricate, reconstruct from memory, or formalize qualitative prose into equations.
+- If a metric or concept (e.g. "Cox & Snell R-square", "Durbin-Watson", "Hosmer-Lemeshow", "Bonferroni") is ONLY named in prose, or only shown with a plugged-in numeric result (e.g. "R^2 = 0.32", "d = 1.22"), or uses garbled unreadable PDF symbols, DO NOT include it.
+- If the uploaded notes do not contain readable mathematical equations, return { "formulas": [] }.
+Return JSON: { "formulas": [ { "name": string, "latex": string, "variables": string, "whenToUse": string, "topic": string } ] }.
+In "latex", provide clean KaTeX-compatible LaTeX WITHOUT surrounding $$ or $ delimiters.`,
+    `RAW GEMINI-EXTRACTED FORMULAS:\n${JSON.stringify(rawExtractedFormulas, null, 2)}\n\nNOTES CONTEXT:\n${notesText}`
+  );
+
+  const allNotesText = collectMaterialText(subject, 'notes', 500000);
+  return (result.formulas || [])
+    .map((f) => ({
+      id: uuid(),
+      name: f.name?.trim() || 'Formula',
+      latex: (f.latex || '').replace(/^\$\$?|\$\$?$/g, '').trim(),
+      variables: f.variables?.trim() || '',
+      whenToUse: f.whenToUse?.trim() || '',
+      topic: f.topic?.trim() || 'General',
+    }))
+    .filter((f) => Boolean(f.latex) && isFormulaGroundedInText(f, allNotesText));
+}
+
+export async function generateFlashcardsWithOpenAI(params: {
+  subject: SubjectWorkspace;
+  topics: string[];
+  count: number;
+  focusMode: 'balanced' | 'formulas' | 'definitions' | 'exam_traps';
+}): Promise<Flashcard[]> {
+  const budget = await getContextBudget(55000);
+  const notesText = filterNotesForTopics(params.subject, params.topics, Math.min(budget, 120000));
+  const syllabusText = collectMaterialText(params.subject, 'syllabus', 15000);
+
+  if (!notesText && !syllabusText) {
+    throw new Error('Upload notes or a syllabus before generating flashcards.');
+  }
+
+  type RawFlashcardsResp = {
+    flashcards?: Array<{
+      topic?: string;
+      front?: string;
+      question?: string;
+      back?: string;
+      answer?: string;
+      explanation?: string;
+      hint?: string;
+      difficulty?: 'easy' | 'medium' | 'hard';
+    }>;
+  };
+
+  const mapValid = (raw: RawFlashcardsResp): Flashcard[] =>
+    (raw.flashcards || [])
+      .map((fc) => {
+        const front = (fc.front || fc.question || '').trim();
+        const back = (fc.back || fc.answer || fc.explanation || '').trim();
+        const difficulty: Flashcard['difficulty'] =
+          fc.difficulty === 'easy' || fc.difficulty === 'hard' ? fc.difficulty : 'medium';
+        return {
+          id: uuid(),
+          topic: fc.topic?.trim() || params.topics[0] || 'General',
+          front,
+          back,
+          hint: fc.hint?.trim() || '',
+          difficulty,
+          confidence: 'new' as const,
+          reviewCount: 0,
+        };
+      })
+      .filter((c) => Boolean(c.front && c.back));
+
+  const result = await generateJson<RawFlashcardsResp>(
+    `You are an active-recall flashcard designer.
+Generate ${params.count} high-yield flashcards grounded strictly in the provided notes using clean markdown and KaTeX math ($...$ inline, $$...$$ block).
+Focus mode: ${params.focusMode}.
+CRITICAL: Every single flashcard MUST have BOTH a non-empty "front" question AND a non-empty, thorough "back" answer. Never leave "back" empty.
+Return JSON: { "flashcards": [ { "topic": string, "front": string, "back": string, "hint": string, "difficulty": "easy"|"medium"|"hard" } ] }.`,
+    `TARGET TOPICS: ${params.topics.length ? params.topics.join(', ') : 'All covered topics'}\n\nSYLLABUS:\n${syllabusText}\n\nNOTES:\n${notesText}`,
+    (parsed) => {
+      if (mapValid(parsed).length === 0) {
+        throw new Error('The AI returned flashcards without answers.');
+      }
+    }
+  );
+
+  return mapValid(result);
+}
+
+export async function generateCustomTestWithOpenAI(params: {
+  subject: SubjectWorkspace;
+  title: string;
+  topics: string[];
+  questionTypes: TestQuestionType[];
+  questionCount: number;
+  difficulty: 'easy' | 'medium' | 'hard' | 'exam_level';
+  durationMinutes: number;
+}): Promise<CustomTest> {
+  const notesText = filterNotesForTopics(params.subject, params.topics, 50000);
+  const pastPapersText = collectMaterialText(params.subject, 'past_paper', 20000);
+  const syllabusText = collectMaterialText(params.subject, 'syllabus', 10000);
+
+  if (!notesText && !pastPapersText && !syllabusText) {
+    throw new Error('Upload notes, syllabus, or past papers before generating a custom test.');
+  }
+
+  const result = await generateJson<{
+    questions?: Array<{
+      type?: TestQuestionType;
+      topic?: string;
+      marks?: number;
+      question?: string;
+      options?: string[];
+      correctAnswer?: string;
+      rubricOrExplanation?: string;
+    }>;
+  }>(
+    `You are an exam-paper author creating a customized practice test.
+Generate exactly ${params.questionCount} questions across these types: ${params.questionTypes.join(', ')}.
+Difficulty: ${params.difficulty}.
+Use clean markdown and KaTeX math ($...$ / $$...$$).
+For "mcq" questions, include 4 clear options in "options" and put the exact matching option text in "correctAnswer".
+Return JSON: { "questions": [ { "type": "mcq"|"short_answer"|"numerical"|"long_answer", "topic": string, "marks": number, "question": string, "options": string[] (only for mcq), "correctAnswer": string, "rubricOrExplanation": string } ] }.`,
+    `TOPICS: ${params.topics.length ? params.topics.join(', ') : 'All subject topics'}\n\nSYLLABUS:\n${syllabusText}\n\nNOTES:\n${notesText}\n\nPAST PAPER STYLE REFERENCE:\n${pastPapersText}`
+  );
+
+  return {
+    id: uuid(),
+    title: params.title.trim() || `Custom Test (${params.difficulty})`,
+    createdAt: new Date().toISOString(),
+    topics: params.topics,
+    difficulty: params.difficulty,
+    durationMinutes: params.durationMinutes,
+    questions: (result.questions || []).map((q) => ({
+      id: uuid(),
+      type: q.type || 'short_answer',
+      topic: q.topic?.trim() || params.topics[0] || 'General',
+      marks: Number(q.marks || (q.type === 'mcq' ? 1 : q.type === 'long_answer' ? 5 : 2)),
+      question: q.question?.trim() || '',
+      options: q.type === 'mcq' && Array.isArray(q.options) ? q.options : undefined,
+      correctAnswer: q.correctAnswer?.trim() || '',
+      rubricOrExplanation: q.rubricOrExplanation?.trim() || '',
+    })),
+  };
+}
+
+export async function gradeCustomTestWithOpenAI(params: {
+  test: CustomTest;
+  answers: Record<string, string>;
+}): Promise<NonNullable<CustomTest['lastAttempt']>> {
+  const payload = params.test.questions.map((q) => ({
+    questionId: q.id,
+    type: q.type,
+    marks: q.marks,
+    question: q.question,
+    correctAnswer: q.correctAnswer,
+    rubricOrExplanation: q.rubricOrExplanation,
+    studentAnswer: params.answers[q.id] || '',
+  }));
+
+  const result = await generateJson<{
+    results?: Array<{
+      questionId?: string;
+      score?: number;
+      maxScore?: number;
+      isCorrect?: boolean;
+      feedback?: string;
+    }>;
+    overallFeedback?: string;
+  }>(
+    `You are a fair, encouraging exam grader.
+Grade each student answer against the correct answer & rubric. Give partial credit where deserved on short/numerical/long answers.
+Return JSON: { "results": [ { "questionId": string, "score": number, "maxScore": number, "isCorrect": boolean, "feedback": string } ], "overallFeedback": string }.`,
+    JSON.stringify(payload, null, 2)
+  );
+
+  const mappedResults = params.test.questions.map((q) => {
+    const found = result.results?.find((r) => r.questionId === q.id);
+    const maxScore = q.marks;
+    const score = Math.max(0, Math.min(maxScore, Number(found?.score ?? 0)));
+    return {
+      questionId: q.id,
+      score,
+      maxScore,
+      isCorrect: Boolean(found?.isCorrect ?? score >= maxScore * 0.75),
+      feedback: found?.feedback?.trim() || q.rubricOrExplanation,
+    };
+  });
+
+  const totalScore = mappedResults.reduce((sum, r) => sum + r.score, 0);
+  const maxTotalScore = mappedResults.reduce((sum, r) => sum + r.maxScore, 0);
+
+  return {
+    submittedAt: new Date().toISOString(),
+    answers: params.answers,
+    results: mappedResults,
+    totalScore,
+    maxTotalScore,
+    overallFeedback: result.overallFeedback?.trim() || 'Test graded.',
+  };
+}
+
+export async function analyzePastPapersWithOpenAI(subject: SubjectWorkspace): Promise<PastPaperAnalysis> {
+  const papers = subject.materials.filter((m) => m.category === 'past_paper');
+  if (papers.length === 0) {
+    throw new Error('Upload at least one past year paper first.');
+  }
+
+  const papersPayload = papers.map((p) => ({
+    fileName: p.fileName,
+    examMetadata: p.extractedStructure?.examMetadata,
+    extractedText: p.extractedText.slice(0, 18000),
+  }));
+  const syllabusSummary = subject.syllabusTopics.map((t) => `${t.unit}: ${t.title} (${t.coverageStatus})`).join('\n');
+
+  const result = await generateJson<{
+    overview?: string;
+    topicWeightage?: PastPaperAnalysis['topicWeightage'];
+    questionTypeDistribution?: PastPaperAnalysis['questionTypeDistribution'];
+    recurringPatterns?: string[];
+    predictedQuestions?: Array<{
+      probability?: 'High' | 'Medium';
+      topic?: string;
+      questionType?: string;
+      expectedMarks?: string;
+      predictedQuestion?: string;
+      rationale?: string;
+      keyPointsToInclude?: string[];
+    }>;
+  }>(
+    `You are an exam pattern analyst.
+Analyze the uploaded past year papers and syllabus to identify topic weightage, question formats, recurring patterns, and predict likely upcoming exam questions.
+Use clean markdown and KaTeX math ($...$) where relevant.
+Return JSON:
+{
+  "overview": string,
+  "topicWeightage": [ { "topic": string, "frequencyCount": number, "estimatedMarksShare": string, "trend": "rising"|"steady"|"occasional", "notes": string } ],
+  "questionTypeDistribution": [ { "type": string, "percentage": number, "patternNotes": string } ],
+  "recurringPatterns": [ string ],
+  "predictedQuestions": [ { "probability": "High"|"Medium", "topic": string, "questionType": string, "expectedMarks": string, "predictedQuestion": string, "rationale": string, "keyPointsToInclude": [string] } ]
+}`,
+    `SYLLABUS TOPICS:\n${syllabusSummary || '(Not yet analyzed)'}\n\nPAST PAPERS (${papers.length}):\n${JSON.stringify(papersPayload, null, 2)}`
+  );
+
+  return {
+    analyzedAt: new Date().toISOString(),
+    papersCount: papers.length,
+    overview: result.overview?.trim() || 'Analysis complete.',
+    topicWeightage: Array.isArray(result.topicWeightage) ? result.topicWeightage : [],
+    questionTypeDistribution: Array.isArray(result.questionTypeDistribution) ? result.questionTypeDistribution : [],
+    recurringPatterns: Array.isArray(result.recurringPatterns) ? result.recurringPatterns : [],
+    predictedQuestions: (result.predictedQuestions || []).map((pq) => ({
+      id: uuid(),
+      probability: pq.probability === 'High' ? 'High' : 'Medium',
+      topic: pq.topic?.trim() || 'General',
+      questionType: pq.questionType?.trim() || 'Short/Long Answer',
+      expectedMarks: pq.expectedMarks?.trim() || '5',
+      predictedQuestion: pq.predictedQuestion?.trim() || '',
+      rationale: pq.rationale?.trim() || '',
+      keyPointsToInclude: Array.isArray(pq.keyPointsToInclude) ? pq.keyPointsToInclude : [],
+    })),
+  };
+}
+
+export async function runStepByStepTutorWithOpenAI(params: {
+  subject: SubjectWorkspace;
+  topicId: string;
+  topicTitle: string;
+  existingSession?: TutorSession;
+  userMessage?: string;
+  action?: 'start' | 'next_step' | 'message';
+}): Promise<TutorSession> {
+  const topicNotes = filterNotesForTopics(params.subject, [params.topicTitle], 35000);
+  const relatedFormulas = params.subject.formulas
+    .filter((f) => f.topic.toLowerCase().includes(params.topicTitle.toLowerCase()))
+    .map((f) => `- ${f.name}: $$${f.latex}$$ (${f.variables})`)
+    .join('\n');
+
+  const session: TutorSession = params.existingSession
+    ? { ...params.existingSession, messages: [...params.existingSession.messages] }
+    : {
+        topicId: params.topicId,
+        topicTitle: params.topicTitle,
+        currentStep: 1,
+        totalSteps: 5,
+        rollingSummary: '',
+        messages: [],
+      };
+
+  // Rolling context compaction so the tutor never hits context-window bloat!
+  if (session.messages.length > 8) {
+    const older = session.messages.slice(0, session.messages.length - 4);
+    const recent = session.messages.slice(session.messages.length - 4);
+    const compacted = await generateChat(
+      'Condense the prior tutoring turns into a tight factual summary of concepts covered, student understanding, and misconceptions.',
+      [
+        {
+          role: 'user',
+          content: `Existing summary:\n${session.rollingSummary}\n\nTurns to fold in:\n${older
+            .map((m) => `${m.role.toUpperCase()}: ${m.content}`)
+            .join('\n\n')}`,
+        },
+      ]
+    );
+    session.rollingSummary = compacted || session.rollingSummary;
+    session.messages = recent;
+  }
+
+  let effectiveUserPrompt = params.userMessage?.trim() || '';
+  if (params.action === 'start' && session.messages.length === 0) {
+    effectiveUserPrompt = `Start teaching "${params.topicTitle}" step by step. Lay out a clear 5-step roadmap first, then teach Step 1 thoroughly with an intuitive explanation, any relevant formula, and end with 1 quick check-in question before we move to Step 2.`;
+  } else if (params.action === 'next_step') {
+    session.currentStep = Math.min(session.totalSteps, session.currentStep + 1);
+    effectiveUserPrompt = `I'm ready to move to Step ${session.currentStep} of ${session.totalSteps} for "${params.topicTitle}". Teach this step clearly and end with a quick check-in question.`;
+  }
+
+  const userMsg: TutorMessage = {
+    id: uuid(),
+    role: 'user',
+    content: effectiveUserPrompt,
+    createdAt: new Date().toISOString(),
+  };
+  session.messages.push(userMsg);
+
+  const systemPrompt = `You are a patient, crystal-clear step-by-step tutor teaching the topic: "${params.topicTitle}".
+Guidelines:
+- Break learning into ${session.totalSteps} logical steps (currently on Step ${session.currentStep}/${session.totalSteps}).
+- Ground explanations in the student's uploaded notes and formulas below.
+- Use clear intuition, worked examples, and KaTeX math ($...$ inline, $$...$$ display).
+- Keep each response focused on ONE step or answering the student's specific doubt, ending with a brief check-in question or prompt to advance.
+${session.rollingSummary ? `\nPRIOR SESSION SUMMARY:\n${session.rollingSummary}` : ''}
+${relatedFormulas ? `\nRELEVANT FORMULAS:\n${relatedFormulas}` : ''}
+\nUPLOADED NOTES FOR CONTEXT:\n${topicNotes || '(No specific notes uploaded for this topic yet—teach from core principles and flag anything missing from notes.)'}`;
+
+  const replyText = await generateChat(
+    systemPrompt,
+    session.messages.map((m) => ({ role: m.role, content: m.content }))
+  );
+
+  session.messages.push({
+    id: uuid(),
+    role: 'assistant',
+    content: replyText,
+    createdAt: new Date().toISOString(),
+  });
+
+  return session;
+}
+
+export async function testOpenAIConnection(): Promise<{
+  ok: boolean;
+  provider: string;
+  model: string;
+  message: string;
+}> {
+  const settings = await getSettings();
+  if (settings.generationProvider === 'gemini') {
+    if (!settings.geminiApiKey) {
+      return {
+        ok: false,
+        provider: 'gemini',
+        model: settings.generationModel,
+        message: 'Missing Gemini API key.',
+      };
+    }
+    const { result: res, usedModel, switchedFrom } = await runGeminiWithFallback({
+      apiKey: settings.geminiApiKey,
+      primaryModel: settings.generationModel || settings.geminiModel,
+      role: 'generation',
+      run: (ai, model) =>
+        ai.models.generateContent({
+          model,
+          contents: 'Reply with exactly: OK',
+        }),
+    });
+    return {
+      ok: Boolean(res.text),
+      provider: 'gemini',
+      model: usedModel,
+      message: switchedFrom
+        ? `${res.text?.trim() || 'Connected'} (auto-switched from ${switchedFrom})`
+        : res.text?.trim() || 'Connected',
+    };
+  }
+
+  const { provider } = await getOpenAICompatClient();
+  const { result: res, usedModel, switchedFrom } = await runOpenAICompatWithFallback((client, model) =>
+    client.chat.completions.create({
+      model,
+      messages: [{ role: 'user', content: 'Reply with exactly: OK' }],
+      max_tokens: 10,
+    })
+  );
+  return {
+    ok: Boolean(res.choices[0]?.message?.content),
+    provider,
+    model: usedModel,
+    message: switchedFrom
+      ? `${res.choices[0]?.message?.content?.trim() || 'Connected'} (auto-switched from ${switchedFrom})`
+      : res.choices[0]?.message?.content?.trim() || 'Connected',
+  };
+}
+
+
+function expandSubtopics(rawList: string[]): string[] {
+  const expanded: string[] = [];
+  for (const item of rawList) {
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    // If a syllabus line packs many subtopics after a colon (e.g. "Topic: A, B, C, D"), split cleanly
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx > 0 && colonIdx < 50) {
+      const prefix = trimmed.slice(0, colonIdx).trim();
+      const rest = trimmed.slice(colonIdx + 1).trim();
+      const parts = rest.split(/[,;]+/).map((p) => p.trim()).filter(Boolean);
+      if (parts.length >= 3) {
+        for (const p of parts) {
+          expanded.push(`${prefix}: ${p}`);
+        }
+        continue;
+      }
+    }
+    if (trimmed.includes(';') && trimmed.split(';').length >= 2) {
+      for (const p of trimmed.split(';').map((x) => x.trim()).filter(Boolean)) {
+        expanded.push(p);
+      }
+      continue;
+    }
+    expanded.push(trimmed);
+  }
+  return Array.from(new Set(expanded));
+}
+
+export async function generateTopicNotesWithAI(params: {
+  subject: SubjectWorkspace;
+  topicId: string;
+  topicTitle: string;
+  unit?: string;
+  subtopics?: string[];
+}): Promise<TopicStudyNotes> {
+  const syllabusTopic = params.subject.syllabusTopics.find(
+    (t) => t.id === params.topicId || t.title.toLowerCase() === params.topicTitle.toLowerCase()
+  );
+  const rawSubtopics =
+    params.subtopics && params.subtopics.length > 0
+      ? params.subtopics
+      : syllabusTopic?.subtopics || [];
+  const subtopicsList = expandSubtopics(rawSubtopics);
+  const unit = params.unit || syllabusTopic?.unit || 'Core Unit';
+
+  const notesBudget = await getContextBudget(55000);
+  const batchBudget = Math.min(notesBudget, 140000);
+  const syllabusText = collectMaterialText(params.subject, 'syllabus', 12000);
+
+  const visualNotes = params.subject.materials
+    .flatMap((m) =>
+      (m.extractedStructure?.visualDescriptions || []).map((v) => `[${m.fileName}] ${v}`)
+    )
+    .slice(0, 20)
+    .join('\n');
+
+  type RawNotesResponse = {
+    overview?: string;
+    subtopicNotes?: Array<{
+      title?: string;
+      bigIdea?: string;
+      explanation?: string;
+      formulas?: Array<{
+        name?: string;
+        latex?: string;
+        variables?: string;
+        whenToUse?: string;
+      }>;
+      figure?: StudyFigure;
+      workedExample?: string;
+      examTips?: string[];
+      addOns?: string[];
+    }>;
+    keyTakeaways?: string[];
+  };
+
+  // Batch into groups of up to 4 subtopics so every single subtopic gets deep, unhurried coverage
+  const subtopicBatches: string[][] = [];
+  if (subtopicsList.length <= 4) {
+    subtopicBatches.push(subtopicsList);
+  } else {
+    for (let i = 0; i < subtopicsList.length; i += 4) {
+      subtopicBatches.push(subtopicsList.slice(i, i + 4));
+    }
+  }
+
+  const batchResults = await Promise.all(
+    subtopicBatches.map(async (batchSubs, batchIdx) => {
+      const searchTerms = batchSubs.length > 0 ? [params.topicTitle, ...batchSubs] : [params.topicTitle];
+      const topicNotesText = filterNotesForTopics(params.subject, searchTerms, batchBudget);
+
+      const relatedFormulas = params.subject.formulas
+        .filter((f) => {
+          const hay = `${f.topic} ${f.name}`.toLowerCase();
+          const topicMatch =
+            hay.includes(params.topicTitle.toLowerCase()) ||
+            batchSubs.some((s) => hay.includes(s.toLowerCase()));
+          return topicMatch && isFormulaGroundedInText(f, topicNotesText);
+        })
+        .map((f) => `- ${f.name}: $$${f.latex}$$ | Variables: ${f.variables} | Use: ${f.whenToUse}`)
+        .join('\n');
+
+      const resp = await generateJson<RawNotesResponse>(
+        `You are a clear, thorough, student-friendly study-notes writer.
+Your mission: cover EVERY assigned subtopic thoroughly (do not skip details from the uploaded notes) while keeping explanations simple and grounded in the student's UPLOADED NOTES.
+
+Strict Grounding & Formula Rules:
+1. Cover EVERY subtopic listed in ASSIGNED SUBTOPICS with its own dedicated entry in "subtopicNotes" — include all key points, definitions, mechanisms, steps, and examples present in the UPLOADED NOTES so nothing important is left out.
+2. Keep language simple and readable—do NOT pad with unrelated advanced jargon not in the uploaded notes.
+3. STRICT FORMULA RULE (CRITICAL): ONLY include a formula in "formulas[]" if that full algebraic/statistical equation EXPLICITLY appears in readable form in UPLOADED NOTES for that subtopic. If UPLOADED NOTES only name a concept/metric (e.g., "Cox & Snell R-square", "Nagelkerke", "Durbin-Watson", "Hosmer-Lemeshow", "Bonferroni"), or only give a numerical value from an example (e.g. "R^2 = 0.32", "d = 1.22"), or show garbled PDF characters where the equation is unreadable, return "formulas": []. NEVER supply or reconstruct formulas from memory, and NEVER put descriptive prose (e.g. "IS and LM intersect at (Y*, r*)") inside "formulas[]".
+4. If an assigned subtopic is missing from UPLOADED NOTES—or if a brief helpful outside point is NOT mentioned in UPLOADED NOTES—put that outside info ONLY inside "addOns": [...], never mixed into the main explanation.
+5. Use clean markdown + KaTeX math ($...$ inline, $$...$$ block on its own line with blank lines around it). Always wrap math symbols/variables in $...$, and keep plain English text clean and readable (never cram multiple block equations onto one line).
+6. Include a "figure" object when a concept benefits from a visual diagram/graph:
+   - kind: "flow" | "hierarchy" | "cycle" | "axes" | "comparison"
+   - nodes: 2 to 5 concise labeled nodes ({ "id": "n1", "label": "Short title", "sublabel": "Brief note", "highlight": true/false })
+   - edges: optional connections ([{ "from": "n1", "to": "n2", "label": "step" }])
+   - axes (only if kind="axes"): { "xLabel": string, "yLabel": string, "curveHint": "rising"|"falling"|"bell"|"wave"|"u_shape", "points": [{ "x": 0-100, "y": 0-100, "label": string }] }
+7. Return ONLY valid JSON:
+{
+  ${batchIdx === 0 ? '"overview": "2-3 sentence overview of what this topic covers.",' : ''}
+  "subtopicNotes": [
+    {
+      "title": "Subtopic title",
+      "bigIdea": "1-2 simple sentences capturing the core idea.",
+      "explanation": "Thorough yet easy-to-read explanation covering all relevant details from the uploaded notes.",
+      "formulas": [ { "name": string, "latex": string, "variables": string, "whenToUse": string } ],
+      "figure": { "title": string, "caption": string, "kind": "flow"|"hierarchy"|"cycle"|"axes"|"comparison", "nodes": [...], "edges": [...], "axes": {...} },
+      "workedExample": "Step-by-step example from the notes if present (omit if none).",
+      "examTips": ["Practical exam tip or watch-out from the notes"],
+      "addOns": ["Any helpful point NOT mentioned in uploaded notes (or empty [])"]
+    }
+  ]${batchIdx === 0 ? ',\n  "keyTakeaways": ["Concise revision bullet 1", "Concise revision bullet 2"]' : ''}
+}`,
+        `SUBJECT: ${params.subject.name}
+UNIT: ${unit}
+TOPIC: ${params.topicTitle}
+ASSIGNED SUBTOPICS FOR THIS BATCH (${batchIdx + 1}/${subtopicBatches.length}): ${
+          batchSubs.length ? batchSubs.join(' | ') : '(Infer clean complete subtopics covering the uploaded notes for this topic)'
+        }
+
+${syllabusText ? `SYLLABUS CONTEXT:\n${syllabusText}\n` : ''}
+${relatedFormulas ? `EXTRACTED FORMULAS FROM NOTES:\n${relatedFormulas}\n` : ''}
+${visualNotes ? `DIAGRAMS / VISUALS FOUND IN UPLOADED FILES:\n${visualNotes}\n` : ''}
+UPLOADED NOTES:\n${topicNotesText || '(No notes uploaded for this topic yet — clearly put outside explanations in addOns.)'}`
+      );
+      if (Array.isArray(resp.subtopicNotes)) {
+        for (const sn of resp.subtopicNotes) {
+          if (Array.isArray(sn.formulas)) {
+            sn.formulas = sn.formulas.filter((f) =>
+              isFormulaGroundedInText(
+                { name: f.name, latex: (f.latex || '').replace(/^\$\$?|\$\$?$/g, '').trim() },
+                topicNotesText
+              )
+            );
+          }
+        }
+      }
+      return resp;
+    })
+  );
+
+  const combinedRawSubs = batchResults.flatMap((r) => r.subtopicNotes || []);
+  const subtopicNotes: SubtopicNote[] = combinedRawSubs.map((sn) => ({
+    id: uuid(),
+    title: sn.title?.trim() || 'Subtopic',
+    bigIdea: sn.bigIdea?.trim() || '',
+    explanation: sn.explanation?.trim() || '',
+    formulas: Array.isArray(sn.formulas)
+      ? sn.formulas
+          .map((f) => ({
+            name: f.name?.trim() || 'Formula',
+            latex: (f.latex || '').replace(/^\$\$?|\$\$?$/g, '').trim(),
+            variables: f.variables?.trim() || '',
+            whenToUse: f.whenToUse?.trim() || '',
+          }))
+          .filter((f) => Boolean(f.latex))
+      : [],
+    figure:
+      sn.figure && Array.isArray(sn.figure.nodes) && sn.figure.nodes.length > 0
+        ? sn.figure
+        : undefined,
+    workedExample: sn.workedExample?.trim() || undefined,
+    examTips: Array.isArray(sn.examTips) ? sn.examTips : [],
+    addOns: Array.isArray(sn.addOns) ? sn.addOns.filter((a) => Boolean(a?.trim())) : [],
+    followUps: [],
+  }));
+
+  return {
+    topicId: params.topicId,
+    topicTitle: params.topicTitle,
+    unit,
+    generatedAt: new Date().toISOString(),
+    overview: batchResults[0]?.overview?.trim() || '',
+    subtopicNotes,
+    keyTakeaways: Array.isArray(batchResults[0]?.keyTakeaways) ? batchResults[0]!.keyTakeaways! : [],
+    generalFollowUps: [],
+  };
+}
+
+export async function askNotesFollowUpWithAI(params: {
+  subject: SubjectWorkspace;
+  notes: TopicStudyNotes;
+  subtopicId?: string;
+  quotedSnippet?: string;
+  question: string;
+}): Promise<NotesFollowUp> {
+  const subtopic = params.subtopicId
+    ? params.notes.subtopicNotes.find((s) => s.id === params.subtopicId)
+    : undefined;
+
+  const topicNotesText = filterNotesForTopics(
+    params.subject,
+    [params.notes.topicTitle, ...(subtopic ? [subtopic.title] : [])],
+    25000
+  );
+
+  const priorFollowUps = subtopic ? subtopic.followUps : params.notes.generalFollowUps;
+  const noteContext = subtopic
+    ? `SUBTOPIC: ${subtopic.title}\nBIG IDEA: ${subtopic.bigIdea}\nEXPLANATION:\n${subtopic.explanation}\nFORMULAS: ${JSON.stringify(
+        subtopic.formulas
+      )}\nWORKED EXAMPLE: ${subtopic.workedExample || 'None'}`
+    : `TOPIC OVERVIEW: ${params.notes.overview}\nSUBTOPICS COVERED: ${params.notes.subtopicNotes
+        .map((s) => s.title)
+        .join(', ')}`;
+
+  const systemPrompt = `You are a helpful study-notes assistant answering a specific follow-up question on the student's study notes.
+Keep your answer clear, direct, intuitive, and focused specifically on what the student asked—using KaTeX math ($...$ / $$...$$) where helpful.
+
+STUDY NOTES CONTEXT (${params.notes.topicTitle}):
+${noteContext}
+
+${params.quotedSnippet ? `STUDENT HIGHLIGHTED / REFERENCED:\n"${params.quotedSnippet}"\n` : ''}
+${
+  priorFollowUps.length > 0
+    ? `PRIOR FOLLOW-UP Q&AS IN THIS SECTION:\n${priorFollowUps
+        .slice(-4)
+        .map((f) => `Q: ${f.question}\nA: ${f.answer}`)
+        .join('\n\n')}\n`
+    : ''
+}
+UPLOADED SOURCE NOTES:\n${topicNotesText || '(No additional raw notes)'}`;
+
+  const answer = await generateChat(systemPrompt, [
+    { role: 'user', content: params.question.trim() },
+  ]);
+
+  return {
+    id: uuid(),
+    question: params.question.trim(),
+    ...(params.quotedSnippet?.trim() ? { quotedSnippet: params.quotedSnippet.trim() } : {}),
+    answer,
+    createdAt: new Date().toISOString(),
+  };
+}

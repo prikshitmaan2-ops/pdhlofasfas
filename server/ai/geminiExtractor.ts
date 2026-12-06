@@ -1,0 +1,501 @@
+import { GoogleGenAI } from '@google/genai';
+import { PDFDocument } from 'pdf-lib';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { MaterialCategory, UploadedMaterial } from '../../shared/types.js';
+import { getSettings } from '../storage.js';
+import { parseAiJson, runGeminiWithFallback } from './modelFallback.js';
+
+export interface ExtractionOutput {
+  extractedText: string;
+  extractedStructure: NonNullable<UploadedMaterial['extractedStructure']>;
+}
+
+const PDF_PAGES_PER_CHUNK = 6;
+const PDF_CHUNK_CONCURRENCY = 3;
+const DIGITAL_PAGE_GROUP_SIZE = 10;
+
+function parseJsonSafely<T>(rawText: string): T | null {
+  try {
+    return parseAiJson<T>(rawText);
+  } catch {
+    return null;
+  }
+}
+
+function buildExtractionPrompt(category: MaterialCategory, fileName: string): string {
+  const baseInstructions = `You are a precision academic document & visual extraction engine.
+Your ONLY job is to accurately extract all text, mathematical notation (formatted in clean LaTeX using $...$ for inline and $$...$$ for display equations), tables, diagrams, and structural metadata from the provided ${category.replace('_', ' ')} ("${fileName}").
+Do NOT summarize or skip sections — transcribe the full content faithfully.
+Return ONLY valid JSON matching this schema:
+{
+  "extractedText": "Full faithful transcription of the document in clean markdown with LaTeX math preserved.",
+  "summary": "2-4 sentence summary of what this file contains.",
+  "detectedTopics": ["Topic 1", "Topic 2"],
+  "formulas": [
+    {
+      "name": "Formula name",
+      "latex": "LaTeX equation without surrounding $$",
+      "variables": "Brief variable definitions",
+      "whenToUse": "When/where this formula applies",
+      "topic": "Related topic name"
+    }
+  ],
+  "visualDescriptions": ["Description of any diagram, graph, flowchart, circuit, or handwritten figure present"]${
+    category === 'past_paper'
+      ? `,
+  "examMetadata": {
+    "yearOrTerm": "e.g. 2024 End-Sem or Unknown",
+    "totalMarks": "e.g. 100 or Unknown",
+    "sections": ["Section A", "Section B"],
+    "questions": [
+      {
+        "number": "1a",
+        "text": "Full transcribed question text with LaTeX math",
+        "marks": "e.g. 5",
+        "topicGuess": "Most likely syllabus topic",
+        "questionType": "mcq | short_answer | numerical | long_answer | derivation"
+      }
+    ]
+  }`
+      : ''
+  }
+}`;
+
+  if (category === 'syllabus') {
+    return `${baseInstructions}\nFocus especially on preserving every unit, module, chapter, subtopic, and learning objective verbatim in extractedText and listing all units/topics in detectedTopics.`;
+  }
+  if (category === 'past_paper') {
+    return `${baseInstructions}\nFocus especially on transcribing EVERY question, sub-question, mark allocation, and section accurately into examMetadata.questions as well as extractedText.`;
+  }
+  return `${baseInstructions}
+Focus especially on transcribing handwritten/typed notes faithfully, and describing any visual diagrams/sketches in visualDescriptions[].
+STRICT FORMULA RULE: ONLY include an entry in "formulas[]" if the complete algebraic/mathematical equation EXPLICITLY appears in readable form in the document. If the document only names a concept/metric (e.g. "Cox & Snell R-square", "Durbin-Watson", "Hosmer-Lemeshow", "Bonferroni") or only gives a plugged-in sample number (e.g. "R^2 = 0.32", "d = 1.22") or has corrupted unreadable symbols, DO NOT reconstruct or invent the formula from memory.`;
+}
+
+async function runWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+
+  async function runWorker() {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= items.length) return;
+      results[idx] = await worker(items[idx], idx);
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(limit, items.length) }, () => runWorker());
+  await Promise.all(workers);
+  return results;
+}
+
+async function extractMetadataWithGemini(params: {
+  apiKey: string;
+  primaryModel: string;
+  category: MaterialCategory;
+  fileName: string;
+  totalPages: number;
+  fullText: string;
+}): Promise<NonNullable<UploadedMaterial['extractedStructure']>> {
+  const sliceForMeta =
+    params.fullText.length <= 75000
+      ? params.fullText
+      : `${params.fullText.slice(0, 35000)}\n\n[...middle omitted for metadata index...]\n\n${params.fullText.slice(-35000)}`;
+
+  const metaPrompt = `Analyze this extracted ${params.category.replace('_', ' ')} ("${params.fileName}", ${params.totalPages} pages) and return ONLY valid JSON:
+{
+  "summary": "3-4 sentence overview of the full document.",
+  "detectedTopics": ["Every major chapter/unit/topic covered"],
+  "formulas": [
+    {
+      "name": "Formula name (ONLY if the full mathematical equation explicitly appears in EXTRACTED CONTENT)",
+      "latex": "LaTeX without $$",
+      "variables": "Variable meanings",
+      "whenToUse": "When to use",
+      "topic": "Topic name"
+    }
+  ],
+  "visualDescriptions": ["Key figures/diagrams noted in the text"]${
+    params.category === 'past_paper'
+      ? `,
+  "examMetadata": {
+    "yearOrTerm": "e.g. 2024 or Unknown",
+    "totalMarks": "e.g. 100 or Unknown",
+    "sections": ["Section A"],
+    "questions": [ { "number": "1", "text": string, "marks": string, "topicGuess": string, "questionType": string } ]
+  }`
+      : ''
+  }
+}
+
+STRICT FORMULA RULE: Include a formula ONLY if its full equation actually appears in readable form in EXTRACTED CONTENT. NEVER supply or reconstruct formulas from memory when EXTRACTED CONTENT only mentions a metric/concept name (such as Cox & Snell R-square, Durbin-Watson, Hosmer-Lemeshow, etc.) or only states a sample value (like R^2 = 0.32).
+
+EXTRACTED CONTENT:\n${sliceForMeta}`;
+
+  const fallback: NonNullable<UploadedMaterial['extractedStructure']> = {
+    summary: `Extracted all ${params.totalPages} pages from ${params.fileName}.`,
+    detectedTopics: [],
+    formulas: [],
+    visualDescriptions: [],
+  };
+
+  try {
+    const { result: metaRes } = await runGeminiWithFallback({
+      apiKey: params.apiKey,
+      primaryModel: params.primaryModel,
+      role: 'extraction',
+      timeoutMs: 60_000,
+      run: (client, model) =>
+        client.models.generateContent({
+          model,
+          contents: metaPrompt,
+          config: {
+            responseMimeType: 'application/json',
+            temperature: 0.1,
+            maxOutputTokens: 8192,
+          },
+        }),
+    });
+    const parsedMeta = parseJsonSafely<NonNullable<UploadedMaterial['extractedStructure']>>(
+      metaRes.text || '{}'
+    );
+    if (!parsedMeta) return fallback;
+    return {
+      summary:
+        parsedMeta.summary || `Extracted all ${params.totalPages} pages from ${params.fileName}.`,
+      detectedTopics: Array.isArray(parsedMeta.detectedTopics) ? parsedMeta.detectedTopics : [],
+      formulas: Array.isArray(parsedMeta.formulas) ? parsedMeta.formulas : [],
+      visualDescriptions: Array.isArray(parsedMeta.visualDescriptions)
+        ? parsedMeta.visualDescriptions
+        : [],
+      examMetadata: parsedMeta.examMetadata,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+async function extractDigitalPdfLocally(buffer: Buffer): Promise<{
+  totalPages: number;
+  pageTexts: string[];
+  avgCharsPerPage: number;
+  sparsePageNumbers: number[];
+}> {
+  const data = new Uint8Array(buffer);
+  const doc = await pdfjsLib.getDocument({ data, verbosity: 0 }).promise;
+  const pageTexts: string[] = [];
+  let totalChars = 0;
+  const sparsePageNumbers: number[] = [];
+
+  for (let p = 1; p <= doc.numPages; p++) {
+    const page = await doc.getPage(p);
+    const tc = await page.getTextContent();
+    let lastY: number | null = null;
+    const lines: string[] = [];
+    let currentLine = '';
+
+    for (const item of tc.items) {
+      if (!('str' in item)) continue;
+      const str = item.str;
+      const y = Array.isArray(item.transform) ? item.transform[5] : null;
+      if (lastY !== null && y !== null && Math.abs(y - lastY) > 4) {
+        if (currentLine.trim()) lines.push(currentLine.trim());
+        currentLine = str;
+      } else {
+        currentLine += (currentLine && str && !currentLine.endsWith(' ') && !str.startsWith(' ') ? ' ' : '') + str;
+      }
+      if (y !== null) lastY = y;
+    }
+    if (currentLine.trim()) lines.push(currentLine.trim());
+
+    const pageText = lines.join('\n').trim();
+    pageTexts.push(pageText);
+    totalChars += pageText.length;
+    if (pageText.length < 60) {
+      sparsePageNumbers.push(p);
+    }
+  }
+
+  return {
+    totalPages: doc.numPages,
+    pageTexts,
+    avgCharsPerPage: doc.numPages > 0 ? totalChars / doc.numPages : 0,
+    sparsePageNumbers,
+  };
+}
+
+async function extractLargePdfByChunks(params: {
+  apiKey: string;
+  primaryModel: string;
+  category: MaterialCategory;
+  fileName: string;
+  pdfDoc: PDFDocument;
+}): Promise<ExtractionOutput> {
+  const totalPages = params.pdfDoc.getPageCount();
+  const ranges: Array<{ start: number; end: number }> = [];
+  for (let start = 0; start < totalPages; start += PDF_PAGES_PER_CHUNK) {
+    ranges.push({ start, end: Math.min(totalPages, start + PDF_PAGES_PER_CHUNK) });
+  }
+
+  console.log(
+    `[GeminiExtractor] OCR chunking scanned "${params.fileName}" (${totalPages} pages) into ${ranges.length} batches...`
+  );
+
+  const chunkTexts = await runWithConcurrency(ranges, PDF_CHUNK_CONCURRENCY, async (range) => {
+    const chunkPdf = await PDFDocument.create();
+    const indices = Array.from({ length: range.end - range.start }, (_, k) => range.start + k);
+    const copied = await chunkPdf.copyPages(params.pdfDoc, indices);
+    for (const page of copied) {
+      chunkPdf.addPage(page);
+    }
+    const chunkBytes = await chunkPdf.save();
+    const base64Chunk = Buffer.from(chunkBytes).toString('base64');
+
+    const pageLabel = `Pages ${range.start + 1}-${range.end} of ${totalPages}`;
+    const prompt = `Transcribe EVERY page of this PDF excerpt (${pageLabel} from "${params.fileName}") completely and faithfully into clean Markdown.
+Rules:
+- Transcribe ALL headings, definitions, body text, bullet lists, worked examples, and tables. Do NOT summarize or omit content.
+- Format all math/equations in clean LaTeX ($...$ inline, $$...$$ block).
+- For any diagrams, charts, or figures, include a concise "[Figure: ...]" description inline.
+- Start directly with the transcribed content for ${pageLabel}.`;
+
+    const { result: res } = await runGeminiWithFallback({
+      apiKey: params.apiKey,
+      primaryModel: params.primaryModel,
+      role: 'extraction',
+      timeoutMs: 150_000,
+      run: (client, model) =>
+        client.models.generateContent({
+          model,
+          contents: [
+            { inlineData: { mimeType: 'application/pdf', data: base64Chunk } },
+            { text: prompt },
+          ] as never,
+          config: {
+            temperature: 0.1,
+            maxOutputTokens: 16384,
+          },
+        }),
+    });
+
+    const body = (res.text || '').trim();
+    return `## ${pageLabel}\n\n${body}`;
+  });
+
+  const fullText = chunkTexts.join('\n\n---\n\n');
+  const structure = await extractMetadataWithGemini({
+    apiKey: params.apiKey,
+    primaryModel: params.primaryModel,
+    category: params.category,
+    fileName: params.fileName,
+    totalPages,
+    fullText,
+  });
+
+  return {
+    extractedText: fullText,
+    extractedStructure: structure,
+  };
+}
+
+export async function extractMaterialWithGemini(params: {
+  category: MaterialCategory;
+  fileName: string;
+  mimeType: string;
+  buffer?: Buffer;
+  rawText?: string;
+}): Promise<ExtractionOutput> {
+  const settings = await getSettings();
+  if (!settings.geminiApiKey) {
+    throw new Error(
+      'Gemini API key is missing. Add GEMINI_API_KEY in Settings or .env to extract documents and images.'
+    );
+  }
+
+  const isPdf =
+    Boolean(params.buffer) &&
+    (params.mimeType === 'application/pdf' || params.fileName.toLowerCase().endsWith('.pdf'));
+
+  if (isPdf && params.buffer) {
+    try {
+      // Fast local text check first: digital PDFs extract in ~1-4s instead of 2-3 minutes of OCR!
+      const local = await extractDigitalPdfLocally(params.buffer);
+
+      if (local.totalPages > 6 && local.avgCharsPerPage >= 100) {
+        console.log(
+          `[GeminiExtractor] Digital PDF detected for "${params.fileName}" (${local.totalPages} pages, avg ${Math.round(local.avgCharsPerPage)} chars/page). Formatting locally + Gemini metadata pass...`
+        );
+        const sections: string[] = [];
+        for (let i = 0; i < local.totalPages; i += DIGITAL_PAGE_GROUP_SIZE) {
+          const end = Math.min(local.totalPages, i + DIGITAL_PAGE_GROUP_SIZE);
+          const groupBody = local.pageTexts
+            .slice(i, end)
+            .map((t, offset) => `### Page ${i + offset + 1}\n${t}`)
+            .join('\n\n');
+          sections.push(`## Pages ${i + 1}-${end} of ${local.totalPages}\n\n${groupBody}`);
+        }
+        const fullText = sections.join('\n\n---\n\n');
+        const structure = await extractMetadataWithGemini({
+          apiKey: settings.geminiApiKey,
+          primaryModel: settings.geminiModel,
+          category: params.category,
+          fileName: params.fileName,
+          totalPages: local.totalPages,
+          fullText,
+        });
+        return { extractedText: fullText, extractedStructure: structure };
+      }
+
+      // Scanned / image-heavy multi-page PDF -> use Gemini Vision chunked OCR
+      if (local.totalPages > 6) {
+        const pdfDoc = await PDFDocument.load(params.buffer, { ignoreEncryption: true });
+        return await extractLargePdfByChunks({
+          apiKey: settings.geminiApiKey,
+          primaryModel: settings.geminiModel,
+          category: params.category,
+          fileName: params.fileName,
+          pdfDoc,
+        });
+      }
+    } catch (err) {
+      console.warn(`[GeminiExtractor] Fast PDF pipeline fallback for "${params.fileName}":`, err);
+    }
+  }
+
+  const ai = new GoogleGenAI({ apiKey: settings.geminiApiKey });
+  const prompt = buildExtractionPrompt(params.category, params.fileName);
+
+  const contents: Array<Record<string, unknown>> = [];
+
+  if (params.rawText !== undefined) {
+    contents.push({
+      text: `${prompt}\n\n--- SOURCE CONTENT ---\n${params.rawText}`,
+    });
+  } else if (params.buffer) {
+    const isTextLike =
+      params.mimeType.startsWith('text/') ||
+      params.fileName.endsWith('.md') ||
+      params.fileName.endsWith('.txt');
+
+    if (isTextLike) {
+      contents.push({
+        text: `${prompt}\n\n--- SOURCE CONTENT ---\n${params.buffer.toString('utf-8')}`,
+      });
+    } else if (params.buffer.byteLength <= 15 * 1024 * 1024) {
+      contents.push({
+        inlineData: {
+          mimeType: params.mimeType || 'application/octet-stream',
+          data: params.buffer.toString('base64'),
+        },
+      });
+      contents.push({ text: prompt });
+    } else {
+      const blob = new Blob([new Uint8Array(params.buffer)], {
+        type: params.mimeType || 'application/pdf',
+      });
+      const uploaded = await ai.files.upload({
+        file: blob,
+        config: { mimeType: params.mimeType || 'application/pdf', displayName: params.fileName },
+      });
+      contents.push({
+        fileData: {
+          fileUri: uploaded.uri,
+          mimeType: uploaded.mimeType || params.mimeType || 'application/pdf',
+        },
+      });
+      contents.push({ text: prompt });
+    }
+  } else {
+    throw new Error('No file buffer or text provided for Gemini extraction.');
+  }
+
+  const { result: response } = await runGeminiWithFallback({
+    apiKey: settings.geminiApiKey,
+    primaryModel: settings.geminiModel,
+    role: 'extraction',
+    run: (client, model) =>
+      client.models.generateContent({
+        model,
+        contents: contents as never,
+        config: {
+          responseMimeType: 'application/json',
+          temperature: 0.1,
+          maxOutputTokens: 16384,
+        },
+      }),
+  });
+
+  const text = response.text ?? '';
+  const parsed = parseJsonSafely<{
+    extractedText?: string;
+    summary?: string;
+    detectedTopics?: string[];
+    formulas?: Array<{
+      name: string;
+      latex: string;
+      variables: string;
+      whenToUse: string;
+      topic: string;
+    }>;
+    visualDescriptions?: string[];
+    examMetadata?: NonNullable<UploadedMaterial['extractedStructure']>['examMetadata'];
+  }>(text);
+
+  if (!parsed || !parsed.extractedText) {
+    return {
+      extractedText:
+        params.rawText || text || 'Unable to parse structured output; raw extraction saved.',
+      extractedStructure: {
+        summary: 'Extracted raw content.',
+        detectedTopics: [],
+        formulas: [],
+        visualDescriptions: [],
+      },
+    };
+  }
+
+  return {
+    extractedText: parsed.extractedText,
+    extractedStructure: {
+      summary: parsed.summary || '',
+      detectedTopics: Array.isArray(parsed.detectedTopics) ? parsed.detectedTopics : [],
+      formulas: Array.isArray(parsed.formulas) ? parsed.formulas : [],
+      visualDescriptions: Array.isArray(parsed.visualDescriptions)
+        ? parsed.visualDescriptions
+        : [],
+      examMetadata: parsed.examMetadata,
+    },
+  };
+}
+
+export async function testGeminiConnection(): Promise<{
+  ok: boolean;
+  model: string;
+  message: string;
+}> {
+  const settings = await getSettings();
+  if (!settings.geminiApiKey) {
+    return { ok: false, model: settings.geminiModel, message: 'Missing Gemini API key.' };
+  }
+  const { result: res, usedModel, switchedFrom } = await runGeminiWithFallback({
+    apiKey: settings.geminiApiKey,
+    primaryModel: settings.geminiModel,
+    role: 'extraction',
+    run: (client, model) =>
+      client.models.generateContent({
+        model,
+        contents: 'Reply with exactly: OK',
+      }),
+  });
+  return {
+    ok: Boolean(res.text),
+    model: usedModel,
+    message: switchedFrom
+      ? `${res.text?.trim() || 'Connected'} (auto-switched from ${switchedFrom})`
+      : res.text?.trim() || 'Connected',
+  };
+}
