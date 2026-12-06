@@ -82,6 +82,13 @@ async function getFailoverTargets(): Promise<{
   return { primaryProvider: settings.generationProvider, targets };
 }
 
+function compactPromptForSmallWindow(prompt: string, maxChars = 42000): string {
+  if (prompt.length <= maxChars) return prompt;
+  const head = Math.floor(maxChars * 0.65);
+  const tail = maxChars - head;
+  return `${prompt.slice(0, head)}\n\n[...middle condensed to fit provider context limit...]\n\n${prompt.slice(-tail)}`;
+}
+
 async function runWithGenerationFailover<T>(params: {
   timeoutMs?: number;
   runGemini: (ai: import('@google/genai').GoogleGenAI, model: string) => Promise<T>;
@@ -89,14 +96,12 @@ async function runWithGenerationFailover<T>(params: {
 }): Promise<{ result: T; provider: GenerationProvider; model: string; switchedFrom?: string }> {
   const { primaryProvider, targets } = await getFailoverTargets();
   if (targets.length === 0) {
-    throw new Error(
-      `No API keys configured for ${primaryProvider} or any backup provider. Add GEMINI_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, or OPENAI_API_KEY in Settings or Vercel Environment Variables.`
-    );
+    console.error(`[AutoFailover] No API keys configured for ${primaryProvider} or any backup.`);
+    throw new Error('The AI service is temporarily unavailable. Please try again shortly.');
   }
 
   const timeoutMs = params.timeoutMs ?? 120_000;
   const errors: string[] = [];
-  let lastError: unknown;
 
   for (let tIdx = 0; tIdx < targets.length; tIdx++) {
     const target = targets[tIdx];
@@ -123,7 +128,6 @@ async function runWithGenerationFailover<T>(params: {
           ...(switched ? { switchedFrom: tIdx > 0 ? primaryProvider : switchedFrom } : {}),
         };
       } catch (err) {
-        lastError = err;
         errors.push(`gemini: ${getErrorMessage(err)}`);
         console.warn(`[AutoFailover] Provider "gemini" exhausted: ${getErrorMessage(err)}`);
         continue;
@@ -168,7 +172,6 @@ async function runWithGenerationFailover<T>(params: {
               : {}),
           };
         } catch (err) {
-          lastError = err;
           if (kIdx === 0 && mIdx === 0) primaryWasPermanent = isPermanentModelError(err);
           const msg = getErrorMessage(err);
           errors.push(`${target.provider}#${kIdx + 1}/${model}: ${msg}`);
@@ -181,10 +184,8 @@ async function runWithGenerationFailover<T>(params: {
     }
   }
 
-  if (errors.length > 1) {
-    throw new Error(`All configured APIs failed (${errors.join(' | ')})`);
-  }
-  throw lastError;
+  console.error(`[AutoFailover] All configured APIs failed: ${errors.join(' | ')}`);
+  throw new Error('The AI service is temporarily busy right now. Please try again in a moment.');
 }
 
 async function getContextBudget(defaultChars: number): Promise<number> {
@@ -214,15 +215,28 @@ export async function generateJson<T>(
       if (validate) validate(data);
       return data;
     },
-    runOpenAI: async (client, model) => {
-      const completion = await client.chat.completions.create({
-        model,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-      });
+    runOpenAI: async (client, model, provider) => {
+      const safeUserPrompt =
+        provider === 'openai' ? userPrompt : compactPromptForSmallWindow(userPrompt, 42000);
+      const messages = [
+        { role: 'system' as const, content: systemPrompt },
+        { role: 'user' as const, content: safeUserPrompt },
+      ];
+      let completion;
+      try {
+        completion = await client.chat.completions.create({
+          model,
+          response_format: { type: 'json_object' },
+          messages,
+        });
+      } catch (err) {
+        const msg = getErrorMessage(err).toLowerCase();
+        if (msg.includes('response_format') || msg.includes('json_object') || msg.includes('400')) {
+          completion = await client.chat.completions.create({ model, messages });
+        } else {
+          throw err;
+        }
+      }
       const data = parseJsonSafely<T>(completion.choices[0]?.message?.content || '{}');
       if (validate) validate(data);
       return data;
@@ -251,10 +265,12 @@ async function generateChat(
       });
       return response.text?.trim() || 'Let us continue.';
     },
-    runOpenAI: async (client, model) => {
+    runOpenAI: async (client, model, provider) => {
+      const safeSystemPrompt =
+        provider === 'openai' ? systemPrompt : compactPromptForSmallWindow(systemPrompt, 36000);
       const completion = await client.chat.completions.create({
         model,
-        messages: [{ role: 'system', content: systemPrompt }, ...messages],
+        messages: [{ role: 'system', content: safeSystemPrompt }, ...messages],
       });
       return completion.choices[0]?.message?.content?.trim() || 'Let us continue.';
     },
@@ -516,14 +532,26 @@ export async function consolidateFormulasWithOpenAI(subject: SubjectWorkspace): 
   const rawExtractedFormulas = subject.materials.flatMap((m) =>
     (m.extractedStructure?.formulas || []).map((f) => ({ ...f, sourceDocId: m.id, sourceFile: m.fileName }))
   );
-  const notesBudget = await getContextBudget(55000);
-  const notesText = collectMaterialText(subject, 'notes', notesBudget);
+  const allNotesText = collectMaterialText(subject, 'notes', 500000);
 
-  if (rawExtractedFormulas.length === 0 && !notesText) {
+  if (rawExtractedFormulas.length === 0 && !allNotesText) {
     throw new Error('Upload notes first so formulas can be extracted and consolidated.');
   }
 
-  const result = await generateJson<{
+  // Split long notes into ~28k char chunks so ALL sections (not just start/end) are scanned and even smaller backup APIs succeed
+  const chunkSize = 28000;
+  const overlap = 1500;
+  const textChunks: string[] = [];
+  if (allNotesText.length <= chunkSize) {
+    if (allNotesText) textChunks.push(allNotesText);
+  } else {
+    for (let pos = 0; pos < allNotesText.length && textChunks.length < 18; pos += chunkSize - overlap) {
+      textChunks.push(allNotesText.slice(pos, pos + chunkSize));
+    }
+  }
+  if (textChunks.length === 0) textChunks.push('');
+
+  type RawFormulaList = {
     formulas?: Array<{
       name?: string;
       latex?: string;
@@ -531,29 +559,59 @@ export async function consolidateFormulasWithOpenAI(subject: SubjectWorkspace): 
       whenToUse?: string;
       topic?: string;
     }>;
-  }>(
-    `You are a mathematical and scientific formula curator.
-Given raw formulas extracted by Gemini and the subject's uploaded notes text, extract and deduplicate ONLY the formulas, equations, and identities whose full algebraic equation EXPLICITLY appears in readable form in NOTES CONTEXT.
-STRICT RULE:
+  };
+
+  const formulaSystemPrompt = `You are a mathematical and scientific formula curator.
+Extract EVERY distinct mathematical, statistical, or economic formula, equation, or identity whose full algebraic equation EXPLICITLY appears in readable form in NOTES CONTEXT (and/or RAW EXTRACTED FORMULAS verified against NOTES CONTEXT).
+STRICT RULES:
+- Include ALL explicit formulas present in the chunk (do NOT stop after 1 formula — capture every distinct equation in this section).
 - NEVER invent, fabricate, reconstruct from memory, or formalize qualitative prose into equations.
 - If a metric or concept (e.g. "Cox & Snell R-square", "Durbin-Watson", "Hosmer-Lemeshow", "Bonferroni") is ONLY named in prose, or only shown with a plugged-in numeric result (e.g. "R^2 = 0.32", "d = 1.22"), or uses garbled unreadable PDF symbols, DO NOT include it.
-- If the uploaded notes do not contain readable mathematical equations, return { "formulas": [] }.
+- If the section truly contains zero readable mathematical equations, return { "formulas": [] }.
 Return JSON: { "formulas": [ { "name": string, "latex": string, "variables": string, "whenToUse": string, "topic": string } ] }.
-In "latex", provide clean KaTeX-compatible LaTeX WITHOUT surrounding $$ or $ delimiters.`,
-    `RAW GEMINI-EXTRACTED FORMULAS:\n${JSON.stringify(rawExtractedFormulas, null, 2)}\n\nNOTES CONTEXT:\n${notesText}`
-  );
+In "latex", provide clean KaTeX-compatible LaTeX WITHOUT surrounding $$ or $ delimiters.`;
 
-  const allNotesText = collectMaterialText(subject, 'notes', 500000);
-  return (result.formulas || [])
-    .map((f) => ({
-      id: uuid(),
-      name: f.name?.trim() || 'Formula',
-      latex: (f.latex || '').replace(/^\$\$?|\$\$?$/g, '').trim(),
-      variables: f.variables?.trim() || '',
-      whenToUse: f.whenToUse?.trim() || '',
-      topic: f.topic?.trim() || 'General',
-    }))
-    .filter((f) => Boolean(f.latex) && isFormulaGroundedInText(f, allNotesText));
+  const batchSize = 3;
+  const collected: ExtractedFormula[] = [];
+  for (let i = 0; i < textChunks.length; i += batchSize) {
+    const slice = textChunks.slice(i, i + batchSize);
+    const chunkResults = await Promise.all(
+      slice.map(async (chunk, offset) => {
+        const chunkIdx = i + offset;
+        const rawBlock =
+          chunkIdx === 0 && rawExtractedFormulas.length > 0
+            ? `RAW EXTRACTED FORMULAS (verify against notes):\n${JSON.stringify(rawExtractedFormulas.slice(0, 60), null, 2)}\n\n`
+            : '';
+        const resp = await generateJson<RawFormulaList>(
+          formulaSystemPrompt,
+          `${rawBlock}NOTES CONTEXT (Section ${chunkIdx + 1}/${textChunks.length}):\n${chunk}`
+        );
+        return (resp.formulas || []).map((f) => ({
+          id: uuid(),
+          name: f.name?.trim() || 'Formula',
+          latex: (f.latex || '').replace(/^\$\$?|\$\$?$/g, '').trim(),
+          variables: f.variables?.trim() || '',
+          whenToUse: f.whenToUse?.trim() || '',
+          topic: f.topic?.trim() || 'General',
+        }));
+      })
+    );
+    for (const list of chunkResults) {
+      collected.push(...list);
+    }
+  }
+
+  // Deduplicate by normalized LaTeX and verify grounding against full notes text
+  const seen = new Set<string>();
+  const unique: ExtractedFormula[] = [];
+  for (const f of collected) {
+    if (!f.latex || !isFormulaGroundedInText(f, allNotesText)) continue;
+    const normKey = f.latex.replace(/\s+|\\text\{|\}/g, '').toLowerCase();
+    if (seen.has(normKey)) continue;
+    seen.add(normKey);
+    unique.push(f);
+  }
+  return unique;
 }
 
 export async function generateFlashcardsWithOpenAI(params: {
@@ -603,16 +661,21 @@ export async function generateFlashcardsWithOpenAI(params: {
       })
       .filter((c) => Boolean(c.front && c.back));
 
+  const minAcceptable = Math.min(params.count, Math.max(2, Math.floor(params.count * 0.5)));
   const result = await generateJson<RawFlashcardsResp>(
     `You are an active-recall flashcard designer.
-Generate ${params.count} high-yield flashcards grounded strictly in the provided notes using clean markdown and KaTeX math ($...$ inline, $$...$$ block).
+Generate EXACTLY ${params.count} distinct high-yield flashcards grounded strictly in the provided notes using clean markdown and KaTeX math ($...$ inline, $$...$$ block).
 Focus mode: ${params.focusMode}.
-CRITICAL: Every single flashcard MUST have BOTH a non-empty "front" question AND a non-empty, thorough "back" answer. Never leave "back" empty.
+CRITICAL: Generate all ${params.count} cards (do not stop after 1 card), and give EVERY single flashcard BOTH a non-empty "front" question AND a non-empty, thorough "back" answer.
 Return JSON: { "flashcards": [ { "topic": string, "front": string, "back": string, "hint": string, "difficulty": "easy"|"medium"|"hard" } ] }.`,
     `TARGET TOPICS: ${params.topics.length ? params.topics.join(', ') : 'All covered topics'}\n\nSYLLABUS:\n${syllabusText}\n\nNOTES:\n${notesText}`,
     (parsed) => {
-      if (mapValid(parsed).length === 0) {
+      const valid = mapValid(parsed);
+      if (valid.length === 0) {
         throw new Error('The AI returned flashcards without answers.');
+      }
+      if (valid.length < minAcceptable) {
+        throw new Error(`The AI returned too few flashcards (${valid.length}/${params.count}).`);
       }
     }
   );

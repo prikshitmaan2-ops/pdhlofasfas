@@ -14,7 +14,15 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, options);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+    const serverMsg = (data as { error?: string }).error;
+    if (serverMsg) throw new Error(serverMsg);
+    if (res.status === 413) {
+      throw new Error('This file is too large for a single upload. Please split it or upload as text.');
+    }
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      throw new Error('The AI service took too long or is temporarily busy. Please try again in a moment.');
+    }
+    throw new Error('Something went wrong while contacting the server. Please try again.');
   }
   return data as T;
 }

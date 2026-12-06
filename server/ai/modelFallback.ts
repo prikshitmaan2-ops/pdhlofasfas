@@ -12,10 +12,7 @@ export const GEMINI_FALLBACK_MODELS = [
 export const PROVIDER_FALLBACK_MODELS: Record<GenerationProvider, string[]> = {
   gemini: GEMINI_FALLBACK_MODELS,
   groq: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'],
-  openrouter: [
-    'meta-llama/llama-3.3-70b-instruct:free',
-    'qwen/qwen-2.5-72b-instruct:free',
-  ],
+  openrouter: ['meta-llama/llama-3.3-70b-instruct:free', 'openrouter/free'],
   ollama: ['llama3.2', 'llama3.1', 'qwen2.5'],
   openai: ['gpt-4o-mini', 'gpt-4.1-mini'],
 };
@@ -69,19 +66,31 @@ export function isRecoverableModelError(err: unknown): boolean {
   if (isPermanentModelError(err) || isAuthOrKeyError(err)) return true;
   const msg = getErrorMessage(err).toLowerCase();
   return (
+    msg.includes('400') ||
+    msg.includes('402') ||
+    msg.includes('408') ||
+    msg.includes('413') ||
     msg.includes('429') ||
+    msg.includes('500') ||
+    msg.includes('502') ||
+    msg.includes('503') ||
+    msg.includes('504') ||
+    msg.includes('529') ||
+    msg.includes('bad request') ||
+    msg.includes('invalid_argument') ||
+    msg.includes('decommissioned') ||
+    msg.includes('not supported') ||
+    msg.includes('response_format') ||
     msg.includes('resource_exhausted') ||
     msg.includes('insufficient_quota') ||
     msg.includes('quota') ||
     msg.includes('billing') ||
     msg.includes('credit') ||
     msg.includes('exceeded') ||
+    msg.includes('too large') ||
+    msg.includes('context') ||
     msg.includes('rate limit') ||
     msg.includes('rate_limit') ||
-    msg.includes('500') ||
-    msg.includes('502') ||
-    msg.includes('503') ||
-    msg.includes('504') ||
     msg.includes('overloaded') ||
     msg.includes('unavailable') ||
     msg.includes('timeout') ||
@@ -89,14 +98,47 @@ export function isRecoverableModelError(err: unknown): boolean {
     msg.includes('econnrefused') ||
     msg.includes('econnreset') ||
     msg.includes('etimedout') ||
+    msg.includes('eai_again') ||
+    msg.includes('enotfound') ||
+    msg.includes('network') ||
+    msg.includes('abort') ||
     msg.includes('socket hang up') ||
     msg.includes('fetch failed') ||
     msg.includes('json') ||
     msg.includes('unexpected token') ||
     msg.includes('unterminated') ||
     msg.includes('expected double-quoted') ||
-    msg.includes('without answers')
+    msg.includes('without answers') ||
+    msg.includes('too few') ||
+    msg.includes('empty')
   );
+}
+
+const USER_SAFE_PREFIXES = [
+  'Upload ',
+  'No syllabus ',
+  'No notes ',
+  'No files ',
+  'Subject ',
+  'Topic ',
+  'Follow-up ',
+  'Generate study notes ',
+  'Text content is required',
+  'At least one ',
+  'Original binary file ',
+  'The AI service is temporarily',
+];
+
+export function toUserFacingError(
+  err: unknown,
+  fallback = 'The AI service is temporarily busy right now. Please try again in a moment.'
+): string {
+  const raw = getErrorMessage(err).trim();
+  console.error('[StudyCopilot Error]', raw);
+  if (USER_SAFE_PREFIXES.some((prefix) => raw.startsWith(prefix))) {
+    return raw;
+  }
+  return fallback;
 }
 
 export function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {

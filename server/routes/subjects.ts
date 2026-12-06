@@ -6,6 +6,7 @@ import {
   extractMaterialWithGemini,
   extractMetadataOnly,
 } from '../ai/geminiExtractor.js';
+import { toUserFacingError } from '../ai/modelFallback.js';
 import {
   analyzePastPapersWithOpenAI,
   analyzeSyllabusCoverageWithOpenAI,
@@ -140,7 +141,7 @@ subjectsRouter.post('/:id/materials/upload', upload.array('files', 10), async (r
     await saveSubject(subject);
     res.json({ subject, addedCount: added.length, materialId: added[added.length - 1]?.id });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: toUserFacingError(err, 'Unable to process this file right now. Please try again.') });
   }
 });
 
@@ -203,7 +204,7 @@ subjectsRouter.post(
       await saveSubject(subject);
       res.json({ subject, materialId: material.id });
     } catch (err) {
-      res.status(500).json({ error: (err as Error).message });
+      res.status(500).json({ error: toUserFacingError(err, 'Unable to process this file right now. Please try again.') });
     }
   }
 );
@@ -262,7 +263,7 @@ subjectsRouter.post('/:id/materials/text', async (req, res) => {
     await saveSubject(subject);
     res.json({ subject, materialId });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: toUserFacingError(err) });
   }
 });
 
@@ -320,7 +321,7 @@ subjectsRouter.post('/:id/materials/:materialId/re-extract', async (req, res) =>
     await saveSubject(subject);
     res.json({ subject, material });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: toUserFacingError(err, 'Unable to extract this file right now. Please try again.') });
   }
 });
 
@@ -336,7 +337,7 @@ subjectsRouter.post('/:id/analyze-coverage', async (req, res) => {
     await saveSubject(subject);
     res.json({ subject });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: toUserFacingError(err) });
   }
 });
 
@@ -376,7 +377,7 @@ subjectsRouter.post('/:id/formulas/generate', async (req, res) => {
     await saveSubject(subject);
     res.json({ subject });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: toUserFacingError(err) });
   }
 });
 
@@ -398,7 +399,7 @@ subjectsRouter.post('/:id/flashcards/generate', async (req, res) => {
     await saveSubject(subject);
     res.json({ subject });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: toUserFacingError(err) });
   }
 });
 
@@ -458,7 +459,7 @@ subjectsRouter.post('/:id/tests/generate', async (req, res) => {
     await saveSubject(subject);
     res.json({ subject, test });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: toUserFacingError(err) });
   }
 });
 
@@ -481,7 +482,7 @@ subjectsRouter.post('/:id/tests/:testId/grade', async (req, res) => {
     await saveSubject(subject);
     res.json({ subject, test });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: toUserFacingError(err) });
   }
 });
 
@@ -497,7 +498,7 @@ subjectsRouter.post('/:id/past-papers/analyze', async (req, res) => {
     await saveSubject(subject);
     res.json({ subject });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: toUserFacingError(err) });
   }
 });
 
@@ -529,7 +530,7 @@ subjectsRouter.post('/:id/tutor', async (req, res) => {
     await saveSubject(subject);
     res.json({ subject, session: updatedSession });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: toUserFacingError(err) });
   }
 });
 
@@ -559,7 +560,7 @@ subjectsRouter.post('/:id/notes/generate', async (req, res) => {
     await saveSubject(subject);
     res.json({ subject, notes });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: toUserFacingError(err) });
   }
 });
 
@@ -609,6 +610,6 @@ subjectsRouter.post('/:id/notes/followup', async (req, res) => {
     await saveSubject(subject);
     res.json({ subject, notes, followUp });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: toUserFacingError(err) });
   }
 });
