@@ -241,4 +241,5 @@ export interface PublicAppSettings {
   generationKeyPreview: string;
   generationModel: string;
   generationBaseUrl: string;
+  failoverSummary?: Array<{ provider: GenerationProvider; keyCount: number }>;
 }

@@ -4,6 +4,7 @@ import {
   CustomTest,
   ExtractedFormula,
   Flashcard,
+  GenerationProvider,
   NotesFollowUp,
   PastPaperAnalysis,
   StudyFigure,
@@ -15,116 +16,205 @@ import {
   TutorMessage,
   TutorSession,
 } from '../../shared/types.js';
-import { getSettings, saveSettings } from '../storage.js';
+import {
+  getGeminiApiKeys,
+  getProviderKeyPool,
+  getSettings,
+  PROVIDER_DEFAULTS,
+  saveSettings,
+} from '../storage.js';
 import {
   getErrorMessage,
+  isAuthOrKeyError,
   isPermanentModelError,
   isRecoverableModelError,
   parseAiJson,
   PROVIDER_FALLBACK_MODELS,
   runGeminiWithFallback,
   uniqueModels,
+  withTimeout,
 } from './modelFallback.js';
 
 function parseJsonSafely<T>(raw: string): T {
   return parseAiJson<T>(raw);
 }
 
-async function getOpenAICompatClient() {
-  const settings = await getSettings();
-  const provider = settings.generationProvider;
-  const apiKey =
-    provider === 'ollama' ? settings.generationApiKey || 'ollama' : settings.generationApiKey;
-  if (!apiKey && provider !== 'ollama') {
-    throw new Error(
-      `API key for "${provider}" is missing. Open API Keys & Models to enter it or switch to Gemini (Free Tier).`
-    );
-  }
-  const client = new OpenAI({
-    apiKey,
-    ...(settings.generationBaseUrl ? { baseURL: settings.generationBaseUrl } : {}),
-  });
-  return { client, model: settings.generationModel, provider };
+interface GenerationTarget {
+  provider: GenerationProvider;
+  keys: string[];
+  primaryModel: string;
+  baseUrl: string;
 }
 
-async function runOpenAICompatWithFallback<T>(
-  run: (client: OpenAI, model: string) => Promise<T>
-): Promise<{ result: T; usedModel: string; switchedFrom?: string }> {
+async function getFailoverTargets(): Promise<{
+  primaryProvider: GenerationProvider;
+  targets: GenerationTarget[];
+}> {
   const settings = await getSettings();
-  const { client, model: primaryModel, provider } = await getOpenAICompatClient();
-  const candidates = uniqueModels(primaryModel, PROVIDER_FALLBACK_MODELS[provider] || []);
-  let lastError: unknown;
-  let primaryWasPermanent = false;
+  const customChain = (process.env.FALLBACK_PROVIDERS || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase() as GenerationProvider)
+    .filter((p) => p in PROVIDER_DEFAULTS);
 
-  for (let i = 0; i < candidates.length; i++) {
-    const model = candidates[i];
-    try {
-      const result = await run(client, model);
-      if (i > 0) {
-        console.warn(`[AutoFallback] ${provider} switched from "${primaryModel}" -> "${model}"`);
-        if (primaryWasPermanent) {
-          await saveSettings({ generationModel: model }).catch(() => {});
+  const defaultOrder: GenerationProvider[] = ['gemini', 'groq', 'openrouter', 'openai'];
+  const order = Array.from(
+    new Set([settings.generationProvider, ...customChain, ...defaultOrder])
+  );
+
+  const targets: GenerationTarget[] = [];
+  for (const provider of order) {
+    const keys =
+      provider === 'gemini'
+        ? getGeminiApiKeys(settings)
+        : getProviderKeyPool(provider, settings);
+    if (keys.length === 0) continue;
+
+    const defaults = PROVIDER_DEFAULTS[provider] || PROVIDER_DEFAULTS.gemini;
+    const isPrimary = provider === settings.generationProvider;
+    targets.push({
+      provider,
+      keys,
+      primaryModel: isPrimary ? settings.generationModel : defaults.model,
+      baseUrl: isPrimary ? settings.generationBaseUrl || defaults.baseUrl : defaults.baseUrl,
+    });
+  }
+
+  return { primaryProvider: settings.generationProvider, targets };
+}
+
+async function runWithGenerationFailover<T>(params: {
+  timeoutMs?: number;
+  runGemini: (ai: import('@google/genai').GoogleGenAI, model: string) => Promise<T>;
+  runOpenAI: (client: OpenAI, model: string, provider: GenerationProvider) => Promise<T>;
+}): Promise<{ result: T; provider: GenerationProvider; model: string; switchedFrom?: string }> {
+  const { primaryProvider, targets } = await getFailoverTargets();
+  if (targets.length === 0) {
+    throw new Error(
+      `No API keys configured for ${primaryProvider} or any backup provider. Add GEMINI_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, or OPENAI_API_KEY in Settings or Vercel Environment Variables.`
+    );
+  }
+
+  const timeoutMs = params.timeoutMs ?? 120_000;
+  const errors: string[] = [];
+  let lastError: unknown;
+
+  for (let tIdx = 0; tIdx < targets.length; tIdx++) {
+    const target = targets[tIdx];
+
+    if (target.provider === 'gemini') {
+      try {
+        const { result, usedModel, switchedFrom } = await runGeminiWithFallback({
+          apiKey: target.keys,
+          primaryModel: target.primaryModel,
+          role: 'generation',
+          timeoutMs,
+          run: params.runGemini,
+        });
+        const switched = tIdx > 0 || Boolean(switchedFrom);
+        if (tIdx > 0) {
+          console.warn(
+            `[AutoFailover] Generation switched provider "${primaryProvider}" -> "gemini" (${usedModel})`
+          );
+        }
+        return {
+          result,
+          provider: 'gemini',
+          model: usedModel,
+          ...(switched ? { switchedFrom: tIdx > 0 ? primaryProvider : switchedFrom } : {}),
+        };
+      } catch (err) {
+        lastError = err;
+        errors.push(`gemini: ${getErrorMessage(err)}`);
+        console.warn(`[AutoFailover] Provider "gemini" exhausted: ${getErrorMessage(err)}`);
+        continue;
+      }
+    }
+
+    const models = uniqueModels(
+      target.primaryModel,
+      PROVIDER_FALLBACK_MODELS[target.provider] || []
+    );
+    let primaryWasPermanent = false;
+
+    for (let kIdx = 0; kIdx < target.keys.length; kIdx++) {
+      const client = new OpenAI({
+        apiKey: target.keys[kIdx],
+        ...(target.baseUrl ? { baseURL: target.baseUrl } : {}),
+      });
+
+      for (let mIdx = 0; mIdx < models.length; mIdx++) {
+        const model = models[mIdx];
+        try {
+          const result = await withTimeout(
+            params.runOpenAI(client, model, target.provider),
+            timeoutMs,
+            `${target.provider} (${model})`
+          );
+          const switched = tIdx > 0 || kIdx > 0 || mIdx > 0;
+          if (switched) {
+            console.warn(
+              `[AutoFailover] Generation succeeded on ${target.provider} key #${kIdx + 1}/${target.keys.length} (${model})`
+            );
+            if (tIdx === 0 && kIdx === 0 && mIdx > 0 && primaryWasPermanent) {
+              await saveSettings({ generationModel: model }).catch(() => {});
+            }
+          }
+          return {
+            result,
+            provider: target.provider,
+            model,
+            ...(switched
+              ? { switchedFrom: tIdx > 0 ? primaryProvider : target.primaryModel }
+              : {}),
+          };
+        } catch (err) {
+          lastError = err;
+          if (kIdx === 0 && mIdx === 0) primaryWasPermanent = isPermanentModelError(err);
+          const msg = getErrorMessage(err);
+          errors.push(`${target.provider}#${kIdx + 1}/${model}: ${msg}`);
+          console.warn(
+            `[AutoFailover] ${target.provider} key #${kIdx + 1} (${model}) failed: ${msg}`
+          );
+          if (isAuthOrKeyError(err)) break; // Bad key -> jump directly to next key or provider
         }
       }
-      return {
-        result,
-        usedModel: model,
-        ...(i > 0 ? { switchedFrom: primaryModel } : {}),
-      };
-    } catch (err) {
-      lastError = err;
-      if (i === 0) primaryWasPermanent = isPermanentModelError(err);
-      const canRetry = isRecoverableModelError(err) && i < candidates.length - 1;
-      console.warn(`[AutoFallback] ${provider} model "${model}" failed: ${getErrorMessage(err)}`);
-      if (!canRetry) break;
     }
   }
 
+  if (errors.length > 1) {
+    throw new Error(`All configured APIs failed (${errors.join(' | ')})`);
+  }
   throw lastError;
 }
 
 async function getContextBudget(defaultChars: number): Promise<number> {
-  const settings = await getSettings();
-  return settings.generationProvider === 'gemini' ? Math.max(defaultChars, 450000) : defaultChars;
+  const { targets } = await getFailoverTargets();
+  return targets[0]?.provider === 'gemini' ? Math.max(defaultChars, 450000) : defaultChars;
 }
 
-async function generateJson<T>(
+export async function generateJson<T>(
   systemPrompt: string,
   userPrompt: string,
   validate?: (parsed: T) => void
 ): Promise<T> {
-  const settings = await getSettings();
-
-  if (settings.generationProvider === 'gemini') {
-    if (!settings.geminiApiKey) {
-      throw new Error('Gemini API key is missing. Add GEMINI_API_KEY in Settings or .env.');
-    }
-    const { result: parsed } = await runGeminiWithFallback({
-      apiKey: settings.geminiApiKey,
-      primaryModel: settings.generationModel || settings.geminiModel,
-      role: 'generation',
-      timeoutMs: 120_000,
-      run: async (ai, model) => {
-        const response = await ai.models.generateContent({
-          model,
-          contents: userPrompt,
-          config: {
-            systemInstruction: systemPrompt,
-            responseMimeType: 'application/json',
-            temperature: 0.2,
-            maxOutputTokens: 16384,
-          },
-        });
-        const data = parseJsonSafely<T>(response.text || '{}');
-        if (validate) validate(data);
-        return data;
-      },
-    });
-    return parsed;
-  }
-
-  try {
-    const { result: parsed } = await runOpenAICompatWithFallback(async (client, model) => {
+  const { result } = await runWithGenerationFailover<T>({
+    timeoutMs: 120_000,
+    runGemini: async (ai, model) => {
+      const response = await ai.models.generateContent({
+        model,
+        contents: userPrompt,
+        config: {
+          systemInstruction: systemPrompt,
+          responseMimeType: 'application/json',
+          temperature: 0.2,
+          maxOutputTokens: 16384,
+        },
+      });
+      const data = parseJsonSafely<T>(response.text || '{}');
+      if (validate) validate(data);
+      return data;
+    },
+    runOpenAI: async (client, model) => {
       const completion = await client.chat.completions.create({
         model,
         response_format: { type: 'json_object' },
@@ -136,104 +226,40 @@ async function generateJson<T>(
       const data = parseJsonSafely<T>(completion.choices[0]?.message?.content || '{}');
       if (validate) validate(data);
       return data;
-    });
-    return parsed;
-  } catch (err) {
-    if (settings.geminiApiKey) {
-      console.warn(
-        `[AutoFallback] ${settings.generationProvider} failed (${getErrorMessage(err)}); falling back to Gemini.`
-      );
-      const { result: parsed } = await runGeminiWithFallback({
-        apiKey: settings.geminiApiKey,
-        primaryModel: settings.geminiModel,
-        role: 'generation',
-        timeoutMs: 120_000,
-        run: async (ai, model) => {
-          const response = await ai.models.generateContent({
-            model,
-            contents: userPrompt,
-            config: {
-              systemInstruction: systemPrompt,
-              responseMimeType: 'application/json',
-              temperature: 0.2,
-              maxOutputTokens: 16384,
-            },
-          });
-          const data = parseJsonSafely<T>(response.text || '{}');
-          if (validate) validate(data);
-          return data;
-        },
-      });
-      return parsed;
-    }
-    throw err;
-  }
+    },
+  });
+  return result;
 }
 
 async function generateChat(
   systemPrompt: string,
   messages: Array<{ role: 'user' | 'assistant'; content: string }>
 ): Promise<string> {
-  const settings = await getSettings();
-
-  if (settings.generationProvider === 'gemini') {
-    if (!settings.geminiApiKey) {
-      throw new Error('Gemini API key is missing. Add GEMINI_API_KEY in Settings or .env.');
-    }
-    const { result: response } = await runGeminiWithFallback({
-      apiKey: settings.geminiApiKey,
-      primaryModel: settings.generationModel || settings.geminiModel,
-      role: 'generation',
-      run: (ai, model) =>
-        ai.models.generateContent({
-          model,
-          contents: messages.map((m) => ({
-            role: m.role === 'assistant' ? 'model' : 'user',
-            parts: [{ text: m.content }],
-          })),
-          config: {
-            systemInstruction: systemPrompt,
-            temperature: 0.4,
-          },
-        }),
-    });
-    return response.text?.trim() || 'Let us continue.';
-  }
-
-  try {
-    const { result: completion } = await runOpenAICompatWithFallback((client, model) =>
-      client.chat.completions.create({
+  const { result } = await runWithGenerationFailover<string>({
+    timeoutMs: 90_000,
+    runGemini: async (ai, model) => {
+      const response = await ai.models.generateContent({
         model,
-        messages: [{ role: 'system', content: systemPrompt }, ...messages],
-      })
-    );
-    return completion.choices[0]?.message?.content?.trim() || 'Let us continue.';
-  } catch (err) {
-    if (settings.geminiApiKey) {
-      console.warn(
-        `[AutoFallback] ${settings.generationProvider} chat failed (${getErrorMessage(err)}); falling back to Gemini.`
-      );
-      const { result: response } = await runGeminiWithFallback({
-        apiKey: settings.geminiApiKey,
-        primaryModel: settings.geminiModel,
-        role: 'generation',
-        run: (ai, model) =>
-          ai.models.generateContent({
-            model,
-            contents: messages.map((m) => ({
-              role: m.role === 'assistant' ? 'model' : 'user',
-              parts: [{ text: m.content }],
-            })),
-            config: {
-              systemInstruction: systemPrompt,
-              temperature: 0.4,
-            },
-          }),
+        contents: messages.map((m) => ({
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: m.content }],
+        })),
+        config: {
+          systemInstruction: systemPrompt,
+          temperature: 0.4,
+        },
       });
       return response.text?.trim() || 'Let us continue.';
-    }
-    throw err;
-  }
+    },
+    runOpenAI: async (client, model) => {
+      const completion = await client.chat.completions.create({
+        model,
+        messages: [{ role: 'system', content: systemPrompt }, ...messages],
+      });
+      return completion.choices[0]?.message?.content?.trim() || 'Let us continue.';
+    },
+  });
+  return result;
 }
 
 function collectMaterialText(
@@ -860,51 +886,30 @@ export async function testOpenAIConnection(): Promise<{
   model: string;
   message: string;
 }> {
-  const settings = await getSettings();
-  if (settings.generationProvider === 'gemini') {
-    if (!settings.geminiApiKey) {
-      return {
-        ok: false,
-        provider: 'gemini',
-        model: settings.generationModel,
-        message: 'Missing Gemini API key.',
-      };
-    }
-    const { result: res, usedModel, switchedFrom } = await runGeminiWithFallback({
-      apiKey: settings.geminiApiKey,
-      primaryModel: settings.generationModel || settings.geminiModel,
-      role: 'generation',
-      run: (ai, model) =>
-        ai.models.generateContent({
-          model,
-          contents: 'Reply with exactly: OK',
-        }),
-    });
-    return {
-      ok: Boolean(res.text),
-      provider: 'gemini',
-      model: usedModel,
-      message: switchedFrom
-        ? `${res.text?.trim() || 'Connected'} (auto-switched from ${switchedFrom})`
-        : res.text?.trim() || 'Connected',
-    };
-  }
+  const { result: text, provider, model, switchedFrom } = await runWithGenerationFailover<string>({
+    timeoutMs: 30_000,
+    runGemini: async (ai, m) => {
+      const res = await ai.models.generateContent({
+        model: m,
+        contents: 'Reply with exactly: OK',
+      });
+      return res.text?.trim() || 'Connected';
+    },
+    runOpenAI: async (client, m) => {
+      const res = await client.chat.completions.create({
+        model: m,
+        messages: [{ role: 'user', content: 'Reply with exactly: OK' }],
+        max_tokens: 10,
+      });
+      return res.choices[0]?.message?.content?.trim() || 'Connected';
+    },
+  });
 
-  const { provider } = await getOpenAICompatClient();
-  const { result: res, usedModel, switchedFrom } = await runOpenAICompatWithFallback((client, model) =>
-    client.chat.completions.create({
-      model,
-      messages: [{ role: 'user', content: 'Reply with exactly: OK' }],
-      max_tokens: 10,
-    })
-  );
   return {
-    ok: Boolean(res.choices[0]?.message?.content),
+    ok: Boolean(text),
     provider,
-    model: usedModel,
-    message: switchedFrom
-      ? `${res.choices[0]?.message?.content?.trim() || 'Connected'} (auto-switched from ${switchedFrom})`
-      : res.choices[0]?.message?.content?.trim() || 'Connected',
+    model,
+    message: switchedFrom ? `${text} (auto-switched from ${switchedFrom})` : text,
   };
 }
 

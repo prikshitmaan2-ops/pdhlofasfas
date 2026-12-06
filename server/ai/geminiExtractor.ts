@@ -1,9 +1,9 @@
-import { GoogleGenAI } from '@google/genai';
 import { PDFDocument } from 'pdf-lib';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { MaterialCategory, UploadedMaterial } from '../../shared/types.js';
-import { getSettings } from '../storage.js';
+import { getGeminiApiKeys, getSettings } from '../storage.js';
 import { parseAiJson, runGeminiWithFallback } from './modelFallback.js';
+import { generateJson } from './openaiProcessor.js';
 
 export interface ExtractionOutput {
   extractedText: string;
@@ -94,7 +94,7 @@ async function runWithConcurrency<T, R>(
 }
 
 async function extractMetadataWithGemini(params: {
-  apiKey: string;
+  apiKeys: string[];
   primaryModel: string;
   category: MaterialCategory;
   fileName: string;
@@ -144,25 +144,41 @@ EXTRACTED CONTENT:\n${sliceForMeta}`;
   };
 
   try {
-    const { result: metaRes } = await runGeminiWithFallback({
-      apiKey: params.apiKey,
-      primaryModel: params.primaryModel,
-      role: 'extraction',
-      timeoutMs: 60_000,
-      run: (client, model) =>
-        client.models.generateContent({
-          model,
-          contents: metaPrompt,
-          config: {
-            responseMimeType: 'application/json',
-            temperature: 0.1,
-            maxOutputTokens: 8192,
-          },
-        }),
-    });
-    const parsedMeta = parseJsonSafely<NonNullable<UploadedMaterial['extractedStructure']>>(
-      metaRes.text || '{}'
-    );
+    let parsedMeta: NonNullable<UploadedMaterial['extractedStructure']> | null = null;
+    if (params.apiKeys.length > 0) {
+      try {
+        const { result: metaRes } = await runGeminiWithFallback({
+          apiKey: params.apiKeys,
+          primaryModel: params.primaryModel,
+          role: 'extraction',
+          timeoutMs: 60_000,
+          run: (client, model) =>
+            client.models.generateContent({
+              model,
+              contents: metaPrompt,
+              config: {
+                responseMimeType: 'application/json',
+                temperature: 0.1,
+                maxOutputTokens: 8192,
+              },
+            }),
+        });
+        parsedMeta = parseJsonSafely<NonNullable<UploadedMaterial['extractedStructure']>>(
+          metaRes.text || '{}'
+        );
+      } catch {
+        // Fallback to any configured generation backend provider (Groq/OpenRouter/OpenAI)
+        parsedMeta = await generateJson<NonNullable<UploadedMaterial['extractedStructure']>>(
+          'You extract structured metadata as strict JSON.',
+          metaPrompt
+        );
+      }
+    } else {
+      parsedMeta = await generateJson<NonNullable<UploadedMaterial['extractedStructure']>>(
+        'You extract structured metadata as strict JSON.',
+        metaPrompt
+      );
+    }
     if (!parsedMeta) return fallback;
     return {
       summary:
@@ -229,7 +245,7 @@ async function extractDigitalPdfLocally(buffer: Buffer): Promise<{
 }
 
 async function extractLargePdfByChunks(params: {
-  apiKey: string;
+  apiKeys: string[];
   primaryModel: string;
   category: MaterialCategory;
   fileName: string;
@@ -264,7 +280,7 @@ Rules:
 - Start directly with the transcribed content for ${pageLabel}.`;
 
     const { result: res } = await runGeminiWithFallback({
-      apiKey: params.apiKey,
+      apiKey: params.apiKeys,
       primaryModel: params.primaryModel,
       role: 'extraction',
       timeoutMs: 150_000,
@@ -288,7 +304,7 @@ Rules:
 
   const fullText = chunkTexts.join('\n\n---\n\n');
   const structure = await extractMetadataWithGemini({
-    apiKey: params.apiKey,
+    apiKeys: params.apiKeys,
     primaryModel: params.primaryModel,
     category: params.category,
     fileName: params.fileName,
@@ -310,11 +326,7 @@ export async function extractMaterialWithGemini(params: {
   rawText?: string;
 }): Promise<ExtractionOutput> {
   const settings = await getSettings();
-  if (!settings.geminiApiKey) {
-    throw new Error(
-      'Gemini API key is missing. Add GEMINI_API_KEY in Settings or .env to extract documents and images.'
-    );
-  }
+  const geminiKeys = getGeminiApiKeys(settings);
 
   const isPdf =
     Boolean(params.buffer) &&
@@ -327,7 +339,7 @@ export async function extractMaterialWithGemini(params: {
 
       if (local.totalPages > 6 && local.avgCharsPerPage >= 100) {
         console.log(
-          `[GeminiExtractor] Digital PDF detected for "${params.fileName}" (${local.totalPages} pages, avg ${Math.round(local.avgCharsPerPage)} chars/page). Formatting locally + Gemini metadata pass...`
+          `[GeminiExtractor] Digital PDF detected for "${params.fileName}" (${local.totalPages} pages, avg ${Math.round(local.avgCharsPerPage)} chars/page). Formatting locally + metadata pass...`
         );
         const sections: string[] = [];
         for (let i = 0; i < local.totalPages; i += DIGITAL_PAGE_GROUP_SIZE) {
@@ -340,7 +352,7 @@ export async function extractMaterialWithGemini(params: {
         }
         const fullText = sections.join('\n\n---\n\n');
         const structure = await extractMetadataWithGemini({
-          apiKey: settings.geminiApiKey,
+          apiKeys: geminiKeys,
           primaryModel: settings.geminiModel,
           category: params.category,
           fileName: params.fileName,
@@ -352,9 +364,14 @@ export async function extractMaterialWithGemini(params: {
 
       // Scanned / image-heavy multi-page PDF -> use Gemini Vision chunked OCR
       if (local.totalPages > 6) {
+        if (geminiKeys.length === 0) {
+          throw new Error(
+            'Gemini API key is required for scanned PDF/image OCR. Add GEMINI_API_KEY in Settings or Environment Variables.'
+          );
+        }
         const pdfDoc = await PDFDocument.load(params.buffer, { ignoreEncryption: true });
         return await extractLargePdfByChunks({
-          apiKey: settings.geminiApiKey,
+          apiKeys: geminiKeys,
           primaryModel: settings.geminiModel,
           category: params.category,
           fileName: params.fileName,
@@ -366,70 +383,99 @@ export async function extractMaterialWithGemini(params: {
     }
   }
 
-  const ai = new GoogleGenAI({ apiKey: settings.geminiApiKey });
   const prompt = buildExtractionPrompt(params.category, params.fileName);
 
-  const contents: Array<Record<string, unknown>> = [];
+  const isTextLike =
+    params.rawText !== undefined ||
+    (Boolean(params.buffer) &&
+      (params.mimeType.startsWith('text/') ||
+        params.fileName.endsWith('.md') ||
+        params.fileName.endsWith('.txt')));
 
-  if (params.rawText !== undefined) {
-    contents.push({
-      text: `${prompt}\n\n--- SOURCE CONTENT ---\n${params.rawText}`,
-    });
-  } else if (params.buffer) {
-    const isTextLike =
-      params.mimeType.startsWith('text/') ||
-      params.fileName.endsWith('.md') ||
-      params.fileName.endsWith('.txt');
-
-    if (isTextLike) {
-      contents.push({
-        text: `${prompt}\n\n--- SOURCE CONTENT ---\n${params.buffer.toString('utf-8')}`,
-      });
-    } else if (params.buffer.byteLength <= 15 * 1024 * 1024) {
-      contents.push({
-        inlineData: {
-          mimeType: params.mimeType || 'application/octet-stream',
-          data: params.buffer.toString('base64'),
-        },
-      });
-      contents.push({ text: prompt });
-    } else {
-      const blob = new Blob([new Uint8Array(params.buffer)], {
-        type: params.mimeType || 'application/pdf',
-      });
-      const uploaded = await ai.files.upload({
-        file: blob,
-        config: { mimeType: params.mimeType || 'application/pdf', displayName: params.fileName },
-      });
-      contents.push({
-        fileData: {
-          fileUri: uploaded.uri,
-          mimeType: uploaded.mimeType || params.mimeType || 'application/pdf',
-        },
-      });
-      contents.push({ text: prompt });
-    }
-  } else {
-    throw new Error('No file buffer or text provided for Gemini extraction.');
+  if (!params.buffer && params.rawText === undefined) {
+    throw new Error('No file buffer or text provided for document extraction.');
   }
 
-  const { result: response } = await runGeminiWithFallback({
-    apiKey: settings.geminiApiKey,
-    primaryModel: settings.geminiModel,
-    role: 'extraction',
-    run: (client, model) =>
-      client.models.generateContent({
-        model,
-        contents: contents as never,
-        config: {
-          responseMimeType: 'application/json',
-          temperature: 0.1,
-          maxOutputTokens: 16384,
-        },
-      }),
-  });
-
-  const text = response.text ?? '';
+  let text = '';
+  if (isTextLike) {
+    const plain = params.rawText ?? params.buffer!.toString('utf-8');
+    const textPrompt = `${prompt}\n\n--- SOURCE CONTENT ---\n${plain}`;
+    if (geminiKeys.length > 0) {
+      try {
+        const { result: response } = await runGeminiWithFallback({
+          apiKey: geminiKeys,
+          primaryModel: settings.geminiModel,
+          role: 'extraction',
+          run: (client, model) =>
+            client.models.generateContent({
+              model,
+              contents: [{ text: textPrompt }] as never,
+              config: { responseMimeType: 'application/json', temperature: 0.1, maxOutputTokens: 16384 },
+            }),
+        });
+        text = response.text ?? '';
+      } catch {
+        const parsedAlt = await generateJson<Record<string, unknown>>(
+          'You extract structured document contents as strict JSON.',
+          textPrompt
+        );
+        text = JSON.stringify(parsedAlt);
+      }
+    } else {
+      const parsedAlt = await generateJson<Record<string, unknown>>(
+        'You extract structured document contents as strict JSON.',
+        textPrompt
+      );
+      text = JSON.stringify(parsedAlt);
+    }
+  } else {
+    if (geminiKeys.length === 0) {
+      throw new Error(
+        'Gemini API key is missing. Add GEMINI_API_KEY in Settings or Environment Variables for PDF/image vision extraction.'
+      );
+    }
+    const { result: response } = await runGeminiWithFallback({
+      apiKey: geminiKeys,
+      primaryModel: settings.geminiModel,
+      role: 'extraction',
+      run: async (client, model) => {
+        const contents: Array<Record<string, unknown>> = [];
+        if (params.buffer!.byteLength <= 15 * 1024 * 1024) {
+          contents.push({
+            inlineData: {
+              mimeType: params.mimeType || 'application/octet-stream',
+              data: params.buffer!.toString('base64'),
+            },
+          });
+        } else {
+          const blob = new Blob([new Uint8Array(params.buffer!)], {
+            type: params.mimeType || 'application/pdf',
+          });
+          const uploaded = await client.files.upload({
+            file: blob,
+            config: { mimeType: params.mimeType || 'application/pdf', displayName: params.fileName },
+          });
+          contents.push({
+            fileData: {
+              fileUri: uploaded.uri,
+              mimeType: uploaded.mimeType || params.mimeType || 'application/pdf',
+            },
+          });
+        }
+        contents.push({ text: prompt });
+        return client.models.generateContent({
+          model,
+          contents: contents as never,
+          config: {
+            responseMimeType: 'application/json',
+            temperature: 0.1,
+            maxOutputTokens: 16384,
+          },
+        });
+      },
+    });
+    text = response.text ?? '';
+  }
   const parsed = parseJsonSafely<{
     extractedText?: string;
     summary?: string;
@@ -478,11 +524,12 @@ export async function testGeminiConnection(): Promise<{
   message: string;
 }> {
   const settings = await getSettings();
-  if (!settings.geminiApiKey) {
+  const geminiKeys = getGeminiApiKeys(settings);
+  if (geminiKeys.length === 0) {
     return { ok: false, model: settings.geminiModel, message: 'Missing Gemini API key.' };
   }
-  const { result: res, usedModel, switchedFrom } = await runGeminiWithFallback({
-    apiKey: settings.geminiApiKey,
+  const { result: res, usedModel, usedKeyIndex, switchedFrom } = await runGeminiWithFallback({
+    apiKey: geminiKeys,
     primaryModel: settings.geminiModel,
     role: 'extraction',
     run: (client, model) =>
@@ -495,7 +542,7 @@ export async function testGeminiConnection(): Promise<{
     ok: Boolean(res.text),
     model: usedModel,
     message: switchedFrom
-      ? `${res.text?.trim() || 'Connected'} (auto-switched from ${switchedFrom})`
-      : res.text?.trim() || 'Connected',
+      ? `${res.text?.trim() || 'Connected'} (key #${usedKeyIndex + 1}, switched from ${switchedFrom})`
+      : `${res.text?.trim() || 'Connected'}${geminiKeys.length > 1 ? ` (${geminiKeys.length} keys ready)` : ''}`,
   };
 }

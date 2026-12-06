@@ -144,13 +144,13 @@ export function SettingsModal({ settings, onClose, onUpdated }: Props) {
 
           <div style={{ marginBottom: '0.9rem' }}>
             <label className="q-meta" htmlFor="gemini-key-input" style={{ display: 'block', marginBottom: '0.25rem' }}>
-              Gemini API Key (leave blank to keep existing)
+              Gemini API Key(s) (comma-separated for backup keys; leave blank to keep existing)
             </label>
             <input
               id="gemini-key-input"
               type="password"
               className="line"
-              placeholder="AIza..."
+              placeholder="AIza... or key1, key2"
               value={geminiApiKey}
               onChange={(e) => setGeminiApiKey(e.target.value)}
             />
@@ -205,17 +205,26 @@ export function SettingsModal({ settings, onClose, onUpdated }: Props) {
           {preset.needsKey && (
             <div style={{ marginBottom: '0.9rem' }}>
               <label className="q-meta" htmlFor="gen-key-input" style={{ display: 'block', marginBottom: '0.25rem' }}>
-                Provider API Key (leave blank to keep existing)
+                Provider API Key(s) (comma-separated for backup keys; leave blank to keep existing)
               </label>
               <input
                 id="gen-key-input"
                 type="password"
                 className="line"
-                placeholder="Paste key..."
+                placeholder="Paste key or key1, key2..."
                 value={generationApiKey}
                 onChange={(e) => setGenerationApiKey(e.target.value)}
               />
             </div>
+          )}
+
+          {settings.failoverSummary && settings.failoverSummary.length > 0 && (
+            <p className="muted" style={{ fontSize: '0.8rem', margin: '0.5rem 0 0' }}>
+              Auto-failover pool ready:{' '}
+              {settings.failoverSummary
+                .map((x) => `${x.provider} (${x.keyCount} key${x.keyCount > 1 ? 's' : ''})`)
+                .join(' -> ')}
+            </p>
           )}
 
           <div style={{ marginBottom: generationProvider !== 'gemini' ? '0.9rem' : 0 }}>

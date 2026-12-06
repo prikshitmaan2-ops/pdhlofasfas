@@ -83,13 +83,80 @@ function normalizeGeminiModel(model: string | undefined): string {
   return m;
 }
 
-const PROVIDER_DEFAULTS: Record<GenerationProvider, { model: string; baseUrl: string }> = {
+export const PROVIDER_DEFAULTS: Record<GenerationProvider, { model: string; baseUrl: string }> = {
   gemini: { model: DEFAULT_GEMINI_MODEL, baseUrl: '' },
   groq: { model: 'llama-3.3-70b-versatile', baseUrl: 'https://api.groq.com/openai/v1' },
   openrouter: { model: 'meta-llama/llama-3.3-70b-instruct:free', baseUrl: 'https://openrouter.ai/api/v1' },
   ollama: { model: 'llama3.2', baseUrl: 'http://localhost:11434/v1' },
   openai: { model: 'gpt-4o-mini', baseUrl: '' },
 };
+
+export function parseApiKeyList(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return Array.from(
+    new Set(
+      raw
+        .split(/[\r\n,;]+/)
+        .map((k) => k.trim())
+        .filter(Boolean)
+    )
+  );
+}
+
+const PROVIDER_ENV_PREFIX: Record<Exclude<GenerationProvider, 'ollama'>, string> = {
+  gemini: 'GEMINI',
+  groq: 'GROQ',
+  openrouter: 'OPENROUTER',
+  openai: 'OPENAI',
+};
+
+function collectEnvKeys(prefix: string): string[] {
+  const rawList: Array<string | undefined> = [
+    process.env[`${prefix}_API_KEYS`],
+    process.env[`${prefix}_API_KEY`],
+  ];
+  for (let i = 1; i <= 6; i++) {
+    rawList.push(process.env[`${prefix}_API_KEY_${i}`]);
+  }
+  return Array.from(new Set(rawList.flatMap((v) => parseApiKeyList(v))));
+}
+
+export function getProviderKeyPool(
+  provider: GenerationProvider,
+  settings?: Pick<AppSettings, 'geminiApiKey' | 'generationProvider' | 'generationApiKey'>
+): string[] {
+  if (provider === 'ollama') {
+    if (
+      settings?.generationProvider === 'ollama' ||
+      process.env.GENERATION_PROVIDER === 'ollama' ||
+      process.env.OLLAMA_BASE_URL
+    ) {
+      return ['ollama'];
+    }
+    return [];
+  }
+
+  const storedKeys =
+    provider === 'gemini'
+      ? parseApiKeyList(settings?.geminiApiKey)
+      : settings?.generationProvider === provider
+        ? parseApiKeyList(settings?.generationApiKey)
+        : [];
+
+  const envGenKeys =
+    (settings?.generationProvider || process.env.GENERATION_PROVIDER) === provider
+      ? parseApiKeyList(process.env.GENERATION_API_KEY)
+      : [];
+
+  const prefix = PROVIDER_ENV_PREFIX[provider];
+  return Array.from(new Set([...storedKeys, ...envGenKeys, ...collectEnvKeys(prefix)]));
+}
+
+export function getGeminiApiKeys(
+  settings?: Pick<AppSettings, 'geminiApiKey' | 'generationProvider' | 'generationApiKey'>
+): string[] {
+  return getProviderKeyPool('gemini', settings);
+}
 
 export async function getSettings(): Promise<AppSettings> {
   let stored: Partial<AppSettings> & { openaiApiKey?: string; openaiModel?: string } = {};
@@ -106,10 +173,19 @@ export async function getSettings(): Promise<AppSettings> {
     }
   }
 
+  const envProviders: Array<Exclude<GenerationProvider, 'ollama'>> = [
+    'gemini',
+    'groq',
+    'openrouter',
+    'openai',
+  ];
+  const firstEnvProvider = envProviders.find((p) => collectEnvKeys(PROVIDER_ENV_PREFIX[p]).length > 0);
+
   const provider: GenerationProvider =
     stored.generationProvider ||
     (process.env.GENERATION_PROVIDER as GenerationProvider) ||
-    (process.env.OPENAI_API_KEY && !process.env.GEMINI_API_KEY ? 'openai' : 'gemini');
+    firstEnvProvider ||
+    'gemini';
 
   const defaults = PROVIDER_DEFAULTS[provider] || PROVIDER_DEFAULTS.gemini;
   const rawGenerationModel =
@@ -118,20 +194,30 @@ export async function getSettings(): Promise<AppSettings> {
     process.env.GENERATION_MODEL ||
     defaults.model;
 
+  const geminiKeys = Array.from(
+    new Set([...parseApiKeyList(stored.geminiApiKey), ...collectEnvKeys('GEMINI')])
+  );
+  const genStoredOrOpenAi =
+    stored.generationApiKey || (provider === 'openai' ? stored.openaiApiKey : '') || '';
+  const genKeys = Array.from(
+    new Set([
+      ...parseApiKeyList(genStoredOrOpenAi),
+      ...parseApiKeyList(process.env.GENERATION_API_KEY),
+      ...(provider !== 'ollama' ? collectEnvKeys(PROVIDER_ENV_PREFIX[provider]) : []),
+    ])
+  );
+
   return {
-    geminiApiKey: stored.geminiApiKey || process.env.GEMINI_API_KEY || '',
+    geminiApiKey: geminiKeys.join(', '),
     geminiModel: normalizeGeminiModel(stored.geminiModel || process.env.GEMINI_EXTRACTION_MODEL),
     generationProvider: provider,
-    generationApiKey:
-      stored.generationApiKey ||
-      (provider === 'openai' ? stored.openaiApiKey : '') ||
-      process.env.GENERATION_API_KEY ||
-      (provider === 'groq' ? process.env.GROQ_API_KEY : '') ||
-      (provider === 'openai' ? process.env.OPENAI_API_KEY : '') ||
-      '',
+    generationApiKey: genKeys.join(', '),
     generationModel:
       provider === 'gemini' ? normalizeGeminiModel(rawGenerationModel) : rawGenerationModel,
-    generationBaseUrl: stored.generationBaseUrl ?? process.env.GENERATION_BASE_URL ?? defaults.baseUrl,
+    generationBaseUrl:
+      stored.generationBaseUrl ??
+      process.env.GENERATION_BASE_URL ??
+      (provider === 'ollama' ? process.env.OLLAMA_BASE_URL || defaults.baseUrl : defaults.baseUrl),
   };
 }
 
@@ -139,17 +225,38 @@ export async function getPublicSettings(): Promise<PublicAppSettings> {
   const s = await getSettings();
   const usesGeminiKey = s.generationProvider === 'gemini';
   const noKeyNeeded = s.generationProvider === 'ollama';
-  const effectiveKey = usesGeminiKey ? s.geminiApiKey.trim() : s.generationApiKey.trim();
+  const geminiKeys = getGeminiApiKeys(s);
+  const activeGenKeys = usesGeminiKey ? geminiKeys : getProviderKeyPool(s.generationProvider, s);
+  const effectiveKey = activeGenKeys[0] || '';
+
+  const allProviders: GenerationProvider[] = ['gemini', 'groq', 'openrouter', 'openai', 'ollama'];
+  const failoverSummary = allProviders
+    .map((p) => ({ provider: p, keyCount: getProviderKeyPool(p, s).length }))
+    .filter((entry) => entry.keyCount > 0);
 
   return {
-    hasGeminiKey: Boolean(s.geminiApiKey.trim()),
-    geminiKeyPreview: maskKey(s.geminiApiKey.trim()),
+    hasGeminiKey: geminiKeys.length > 0,
+    geminiKeyPreview:
+      geminiKeys.length > 1
+        ? `${maskKey(geminiKeys[0])} (+${geminiKeys.length - 1} backup)`
+        : maskKey(geminiKeys[0] || ''),
     geminiModel: s.geminiModel,
     generationProvider: s.generationProvider,
-    hasGenerationKey: noKeyNeeded ? true : Boolean(effectiveKey),
-    generationKeyPreview: noKeyNeeded ? 'Local (no key)' : maskKey(effectiveKey),
+    hasGenerationKey: noKeyNeeded
+      ? true
+      : activeGenKeys.length > 0 || failoverSummary.length > 0,
+    generationKeyPreview: noKeyNeeded
+      ? 'Local (no key)'
+      : activeGenKeys.length > 1
+        ? `${maskKey(effectiveKey)} (+${activeGenKeys.length - 1} backup)`
+        : effectiveKey
+          ? maskKey(effectiveKey)
+          : failoverSummary[0]
+            ? `Auto -> ${failoverSummary[0].provider}`
+            : '',
     generationModel: s.generationModel,
     generationBaseUrl: s.generationBaseUrl,
+    failoverSummary,
   };
 }
 

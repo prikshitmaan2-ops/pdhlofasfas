@@ -1,7 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import { jsonrepair } from 'jsonrepair';
 import { GenerationProvider } from '../../shared/types.js';
-import { saveSettings } from '../storage.js';
+import { parseApiKeyList, saveSettings } from '../storage.js';
 
 export const GEMINI_FALLBACK_MODELS = [
   'gemini-3.5-flash-lite',
@@ -49,13 +49,33 @@ export function isPermanentModelError(err: unknown): boolean {
   );
 }
 
+export function isAuthOrKeyError(err: unknown): boolean {
+  const msg = getErrorMessage(err).toLowerCase();
+  return (
+    msg.includes('401') ||
+    msg.includes('403') ||
+    msg.includes('api_key_invalid') ||
+    msg.includes('api key not valid') ||
+    msg.includes('invalid_api_key') ||
+    msg.includes('incorrect api key') ||
+    msg.includes('unauthorized') ||
+    msg.includes('permission_denied') ||
+    msg.includes('permission denied') ||
+    msg.includes('expired')
+  );
+}
+
 export function isRecoverableModelError(err: unknown): boolean {
-  if (isPermanentModelError(err)) return true;
+  if (isPermanentModelError(err) || isAuthOrKeyError(err)) return true;
   const msg = getErrorMessage(err).toLowerCase();
   return (
     msg.includes('429') ||
     msg.includes('resource_exhausted') ||
+    msg.includes('insufficient_quota') ||
     msg.includes('quota') ||
+    msg.includes('billing') ||
+    msg.includes('credit') ||
+    msg.includes('exceeded') ||
     msg.includes('rate limit') ||
     msg.includes('rate_limit') ||
     msg.includes('500') ||
@@ -67,6 +87,9 @@ export function isRecoverableModelError(err: unknown): boolean {
     msg.includes('timeout') ||
     msg.includes('timed out') ||
     msg.includes('econnrefused') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('socket hang up') ||
     msg.includes('fetch failed') ||
     msg.includes('json') ||
     msg.includes('unexpected token') ||
@@ -76,7 +99,7 @@ export function isRecoverableModelError(err: unknown): boolean {
   );
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+export function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms / 1000}s`)), ms);
     promise.then(
@@ -93,52 +116,70 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 }
 
 export async function runGeminiWithFallback<T>(params: {
-  apiKey: string;
+  apiKey: string | string[];
   primaryModel: string;
   role: 'extraction' | 'generation';
   timeoutMs?: number;
   run: (ai: GoogleGenAI, model: string) => Promise<T>;
-}): Promise<{ result: T; usedModel: string; switchedFrom?: string }> {
-  const ai = new GoogleGenAI({ apiKey: params.apiKey });
+}): Promise<{ result: T; usedModel: string; usedKeyIndex: number; switchedFrom?: string }> {
+  const keys = Array.isArray(params.apiKey)
+    ? Array.from(new Set(params.apiKey.map((k) => k.trim()).filter(Boolean)))
+    : parseApiKeyList(params.apiKey);
+  if (keys.length === 0) {
+    throw new Error('Gemini API key is missing. Add GEMINI_API_KEY in Settings or .env.');
+  }
+
   const candidates = uniqueModels(params.primaryModel, GEMINI_FALLBACK_MODELS);
   const timeoutMs = params.timeoutMs ?? 90_000;
   let lastError: unknown;
   let primaryWasPermanent = false;
 
-  for (let i = 0; i < candidates.length; i++) {
-    const model = candidates[i];
-    try {
-      const result = await withTimeout(
-        params.run(ai, model),
-        timeoutMs,
-        `Gemini ${params.role} (${model})`
-      );
-      if (i > 0) {
-        console.warn(
-          `[AutoFallback] Gemini ${params.role} switched from "${params.primaryModel}" -> "${model}"`
+  for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
+    const ai = new GoogleGenAI({ apiKey: keys[keyIdx] });
+    for (let i = 0; i < candidates.length; i++) {
+      const model = candidates[i];
+      try {
+        const result = await withTimeout(
+          params.run(ai, model),
+          timeoutMs,
+          `Gemini ${params.role} (${model})`
         );
-        // Only overwrite the user's configured model if the old one was permanently unavailable (404/deprecated)
-        if (primaryWasPermanent) {
-          await saveSettings(
-            params.role === 'extraction'
-              ? { geminiModel: model }
-              : { generationModel: model }
-          ).catch(() => {});
+        const switched = keyIdx > 0 || i > 0;
+        if (switched) {
+          console.warn(
+            `[AutoFallback] Gemini ${params.role} succeeded on key #${keyIdx + 1}/${keys.length}, model "${model}"`
+          );
+          if (keyIdx === 0 && i > 0 && primaryWasPermanent) {
+            await saveSettings(
+              params.role === 'extraction'
+                ? { geminiModel: model }
+                : { generationModel: model }
+            ).catch(() => {});
+          }
         }
+        return {
+          result,
+          usedModel: model,
+          usedKeyIndex: keyIdx,
+          ...(switched
+            ? {
+                switchedFrom:
+                  keyIdx > 0
+                    ? `Gemini key #1 (${params.primaryModel})`
+                    : params.primaryModel,
+              }
+            : {}),
+        };
+      } catch (err) {
+        lastError = err;
+        if (keyIdx === 0 && i === 0) primaryWasPermanent = isPermanentModelError(err);
+        const keyErr = isAuthOrKeyError(err);
+        console.warn(
+          `[AutoFallback] Gemini ${params.role} key #${keyIdx + 1} (${model}) failed: ${getErrorMessage(err)}`
+        );
+        if (keyErr) break; // Dead/invalid key -> skip remaining models on this key and try next key
+        if (!isRecoverableModelError(err) && keyIdx === keys.length - 1) throw err;
       }
-      return {
-        result,
-        usedModel: model,
-        ...(i > 0 ? { switchedFrom: params.primaryModel } : {}),
-      };
-    } catch (err) {
-      lastError = err;
-      if (i === 0) primaryWasPermanent = isPermanentModelError(err);
-      const canRetry = isRecoverableModelError(err) && i < candidates.length - 1;
-      console.warn(
-        `[AutoFallback] Gemini ${params.role} model "${model}" failed: ${getErrorMessage(err)}`
-      );
-      if (!canRetry) break;
     }
   }
 
