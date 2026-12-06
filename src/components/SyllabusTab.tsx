@@ -7,6 +7,8 @@ interface Props {
   subject: SubjectWorkspace;
   onSubjectUpdate: (s: SubjectWorkspace) => void;
   onLearnTopic: (topic: SyllabusTopic) => void;
+  onGoToMaterials?: () => void;
+  onGoToNotes?: () => void;
   onError: (msg: string) => void;
 }
 
@@ -29,7 +31,14 @@ const toRoman = (n: number) => {
   return out || String(n);
 };
 
-export function SyllabusTab({ subject, onSubjectUpdate, onLearnTopic, onError }: Props) {
+export function SyllabusTab({
+  subject,
+  onSubjectUpdate,
+  onLearnTopic,
+  onGoToMaterials,
+  onGoToNotes,
+  onError,
+}: Props) {
   const [loading, setLoading] = useState(false);
 
   const topics = subject.syllabusTopics;
@@ -108,9 +117,29 @@ export function SyllabusTab({ subject, onSubjectUpdate, onLearnTopic, onError }:
           </div>
 
           {topics.length === 0 ? (
-            <p className="empty-line">
-              Upload your syllabus and notes first, then map coverage from the side note.
-            </p>
+            <div>
+              <p className="empty-line" style={{ marginBottom: '0.85rem' }}>
+                {subject.materials.length === 0
+                  ? 'Upload your syllabus or notes first in 01 Upload Files, then come back here to map your chapters.'
+                  : 'Your files are uploaded! Click below to automatically build your topic checklist and see what your notes cover.'}
+              </p>
+              {subject.materials.length === 0 ? (
+                onGoToMaterials && (
+                  <button type="button" className="stamp active" onClick={onGoToMaterials}>
+                    ← Go to 01 Upload Files First
+                  </button>
+                )
+              ) : (
+                <button
+                  type="button"
+                  className="stamp active"
+                  onClick={handleAnalyze}
+                  disabled={loading}
+                >
+                  {loading ? 'Mapping Syllabus...' : 'Map Syllabus vs Notes Now →'}
+                </button>
+              )}
+            </div>
           ) : (
             <ol className="toc">
               {topics.map((topic, idx) => {
@@ -154,7 +183,7 @@ export function SyllabusTab({ subject, onSubjectUpdate, onLearnTopic, onError }:
                           className="stamp active"
                           onClick={() => onLearnTopic(topic)}
                         >
-                          Learn →
+                          Study Notes →
                         </button>
                       </div>
                     </div>
@@ -215,6 +244,11 @@ export function SyllabusTab({ subject, onSubjectUpdate, onLearnTopic, onError }:
               ? 'Re-Analyze Coverage'
               : 'Map Syllabus vs Notes'}
         </button>
+        {topics.length > 0 && onGoToNotes && (
+          <button type="button" className="note-secondary" onClick={onGoToNotes}>
+            Next Step: Study Notes →
+          </button>
+        )}
       </aside>
     </div>
   );

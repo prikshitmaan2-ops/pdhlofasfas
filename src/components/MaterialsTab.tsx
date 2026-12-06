@@ -6,6 +6,7 @@ import { MathMarkdown } from './MathMarkdown';
 interface Props {
   subject: SubjectWorkspace;
   onSubjectUpdate: (s: SubjectWorkspace) => void;
+  onNextStep?: () => void;
   onError: (msg: string) => void;
 }
 
@@ -34,7 +35,7 @@ const toRoman = (n: number) => {
   return out || String(n);
 };
 
-export function MaterialsTab({ subject, onSubjectUpdate, onError }: Props) {
+export function MaterialsTab({ subject, onSubjectUpdate, onNextStep, onError }: Props) {
   const [category, setCategory] = useState<MaterialCategory>('notes');
   const [files, setFiles] = useState<File[]>([]);
   const [pasteTitle, setPasteTitle] = useState('');
@@ -123,7 +124,7 @@ export function MaterialsTab({ subject, onSubjectUpdate, onError }: Props) {
               <span className="q-num">1.</span>
               <span className="q-label">Select Document Category</span>
             </div>
-            <span className="q-meta">Gemini Vision &amp; OCR</span>
+            <span className="q-meta">Pick type → Attach file → Click Extract on right</span>
           </div>
           <div className="stamps" role="group" aria-label="Material type">
             {(['syllabus', 'notes', 'past_paper'] as MaterialCategory[]).map((cat) => (
@@ -292,6 +293,16 @@ export function MaterialsTab({ subject, onSubjectUpdate, onError }: Props) {
                 ? 'Extract Pasted Text'
                 : 'Select File or Paste'}
         </button>
+
+        {subject.materials.length > 0 && onNextStep && (
+          <button
+            type="button"
+            className="note-secondary"
+            onClick={onNextStep}
+          >
+            Next Step: Map Syllabus →
+          </button>
+        )}
       </aside>
 
       {previewMaterial && (

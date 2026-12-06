@@ -25,6 +25,7 @@ export default function App() {
   const [newName, setNewName] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [error, setError] = useState('');
+  const [hideGuide, setHideGuide] = useState(false);
 
   useEffect(() => {
     Promise.all([api.getSettings(), api.listSubjects()])
@@ -98,15 +99,76 @@ export default function App() {
     }
   }
 
-  const tabs: Array<{ id: TabId; label: string }> = [
-    { id: 'materials', label: '01 Materials' },
-    { id: 'syllabus', label: '02 Syllabus' },
-    { id: 'tutor', label: '03 Tutor' },
-    { id: 'formulas', label: '04 Formulas' },
-    { id: 'flashcards', label: '05 Flashcards' },
-    { id: 'tests', label: '06 Custom Tests' },
-    { id: 'past_papers', label: '07 Paper Predictor' },
+  const materialsCount = activeSubject?.materials.length ?? 0;
+  const topicsCount = activeSubject?.syllabusTopics.length ?? 0;
+  const notesCount = Object.keys(activeSubject?.topicNotes || {}).length;
+  const formulasCount = activeSubject?.formulas.length ?? 0;
+  const flashcardsCount = activeSubject?.flashcards.length ?? 0;
+  const testsCount = activeSubject?.tests.length ?? 0;
+  const hasPastAnalysis = Boolean(activeSubject?.pastPaperAnalysis);
+
+  const tabs: Array<{ id: TabId; label: string; done?: boolean }> = [
+    { id: 'materials', label: '01 Upload Files', done: materialsCount > 0 },
+    { id: 'syllabus', label: '02 Map Syllabus', done: topicsCount > 0 },
+    { id: 'tutor', label: '03 Study Notes', done: notesCount > 0 },
+    { id: 'formulas', label: '04 Formulas', done: formulasCount > 0 },
+    { id: 'flashcards', label: '05 Flashcards', done: flashcardsCount > 0 },
+    { id: 'tests', label: '06 Practice Tests', done: testsCount > 0 },
+    { id: 'past_papers', label: '07 Paper Predictor', done: hasPastAnalysis },
   ];
+
+  const nextGuide = (() => {
+    if (!activeSubject) return null;
+    if (materialsCount === 0) {
+      return {
+        step: 'STEP 1 OF 4',
+        text: 'Upload your syllabus, notes, or past papers below: pick a file type, drop files (or paste text), then click Extract on the right.',
+        actions: activeTab !== 'materials' ? [{ label: 'Go to 01 Upload Files →', tab: 'materials' as TabId }] : [],
+      };
+    }
+    if (topicsCount === 0) {
+      return {
+        step: 'STEP 2 OF 4',
+        text: 'Files extracted! Next, map your syllabus topics so StudyCopilot checks what your notes cover and structures every chapter.',
+        actions:
+          activeTab !== 'syllabus'
+            ? [{ label: 'Next: 02 Map Syllabus →', tab: 'syllabus' as TabId }]
+            : [],
+      };
+    }
+    if (notesCount === 0) {
+      return {
+        step: 'STEP 3 OF 4',
+        text: 'Syllabus mapped! Now open Study Notes, pick any topic, and generate detailed exam-ready explanations with formulas & diagrams.',
+        actions:
+          activeTab !== 'tutor'
+            ? [{ label: 'Next: 03 Study Notes →', tab: 'tutor' as TabId }]
+            : [],
+      };
+    }
+    if (formulasCount === 0 || flashcardsCount === 0 || testsCount === 0) {
+      return {
+        step: 'STEP 4 OF 4',
+        text: 'Study notes ready! Build your Formula Sheet, drill with Flashcards, take a Practice Test, or analyze Past Papers.',
+        actions: [
+          ...(formulasCount === 0 && activeTab !== 'formulas'
+            ? [{ label: '04 Formulas →', tab: 'formulas' as TabId }]
+            : []),
+          ...(flashcardsCount === 0 && activeTab !== 'flashcards'
+            ? [{ label: '05 Flashcards →', tab: 'flashcards' as TabId }]
+            : []),
+          ...(testsCount === 0 && activeTab !== 'tests'
+            ? [{ label: '06 Practice Tests →', tab: 'tests' as TabId }]
+            : []),
+        ],
+      };
+    }
+    return {
+      step: 'READY',
+      text: 'All study tools are set up — switch any tab above to revise notes, formulas, flashcards, tests, or past-paper predictions.',
+      actions: [],
+    };
+  })();
 
   const isConnected = Boolean(settings?.hasGeminiKey && settings?.hasGenerationKey);
 
@@ -179,15 +241,41 @@ export default function App() {
                 <div className="q-head">
                   <div className="q-title">
                     <span className="q-num">0.</span>
-                    <span className="q-label">Examination Workspace Setup</span>
+                    <span className="q-label">How StudyCopilot Works (Start Here)</span>
                   </div>
                 </div>
-                <h1 className="page-title" style={{ marginBottom: '1rem' }}>
-                  No active subject paper.
+                <h1 className="page-title" style={{ marginBottom: '0.75rem' }}>
+                  Create your first subject to begin.
                 </h1>
-                <p className="empty-line">
-                  Create a subject booklet to upload your syllabus, notes, and past year papers.
+                <p className="empty-line" style={{ marginBottom: '1rem' }}>
+                  Follow these 4 simple steps to turn your PDFs and notes into an exam-ready toolkit:
                 </p>
+                <ol className="guide-steps">
+                  <li className="guide-step-row">
+                    <span className="mark-tag hl">STEP 1</span>
+                    <span>
+                      <strong>Create a Subject</strong> using the yellow button on the right (e.g. Macroeconomics, Business Analytics).
+                    </span>
+                  </li>
+                  <li className="guide-step-row">
+                    <span className="mark-tag">STEP 2</span>
+                    <span>
+                      <strong>01 Upload Files:</strong> Add your Syllabus, Notes, or Past Papers (PDF, photo, or pasted text).
+                    </span>
+                  </li>
+                  <li className="guide-step-row">
+                    <span className="mark-tag">STEP 3</span>
+                    <span>
+                      <strong>02 Map Syllabus &amp; 03 Study Notes:</strong> Auto-map chapters and generate topic-by-topic study notes.
+                    </span>
+                  </li>
+                  <li className="guide-step-row">
+                    <span className="mark-tag">STEP 4</span>
+                    <span>
+                      <strong>Revise &amp; Test:</strong> Open <strong>04 Formulas</strong>, <strong>05 Flashcards</strong>, <strong>06 Practice Tests</strong>, and <strong>07 Paper Predictor</strong>.
+                    </span>
+                  </li>
+                </ol>
               </div>
             </section>
             <aside className="note">
@@ -207,7 +295,7 @@ export default function App() {
                 className="go"
                 onClick={() => setShowNewSubject(true)}
               >
-                Create First Subject
+                + Create First Subject
               </button>
             </aside>
           </div>
@@ -221,6 +309,35 @@ export default function App() {
               </p>
             </div>
 
+            {nextGuide && !hideGuide && (
+              <div className="guide-strip" role="status">
+                <div className="row" style={{ flex: '1 1 320px' }}>
+                  <span className="mark-tag hl">{nextGuide.step}</span>
+                  <span style={{ fontSize: '0.94rem' }}>{nextGuide.text}</span>
+                </div>
+                <div className="row">
+                  {nextGuide.actions.map((act) => (
+                    <button
+                      key={act.tab}
+                      type="button"
+                      className="stamp active"
+                      onClick={() => setActiveTab(act.tab)}
+                    >
+                      {act.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="stamp"
+                    onClick={() => setHideGuide(true)}
+                    title="Hide step guide"
+                  >
+                    Hide
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="tab-row" role="tablist" aria-label="Study tools">
               {tabs.map((tab) => (
                 <button
@@ -231,7 +348,7 @@ export default function App() {
                   className={`tab-item ${activeTab === tab.id ? 'active' : ''}`}
                   onClick={() => setActiveTab(tab.id)}
                 >
-                  {tab.label}
+                  {tab.label}{tab.done ? ' ✓' : ''}
                 </button>
               ))}
             </div>
@@ -240,6 +357,7 @@ export default function App() {
               <MaterialsTab
                 subject={activeSubject}
                 onSubjectUpdate={updateSubjectInList}
+                onNextStep={() => setActiveTab('syllabus')}
                 onError={setError}
               />
             )}
@@ -251,6 +369,8 @@ export default function App() {
                   setTutorTopic(topic);
                   setActiveTab('tutor');
                 }}
+                onGoToMaterials={() => setActiveTab('materials')}
+                onGoToNotes={() => setActiveTab('tutor')}
                 onError={setError}
               />
             )}
@@ -260,6 +380,7 @@ export default function App() {
                 selectedTopic={tutorTopic}
                 onSelectTopic={setTutorTopic}
                 onSubjectUpdate={updateSubjectInList}
+                onNavigateTab={(tab) => setActiveTab(tab)}
                 onError={setError}
               />
             )}

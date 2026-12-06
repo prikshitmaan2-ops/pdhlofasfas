@@ -9,6 +9,7 @@ interface Props {
   selectedTopic: SyllabusTopic | null;
   onSelectTopic: (t: SyllabusTopic | null) => void;
   onSubjectUpdate: (s: SubjectWorkspace) => void;
+  onNavigateTab?: (tab: 'materials' | 'syllabus' | 'formulas' | 'flashcards' | 'tests') => void;
   onError: (msg: string) => void;
 }
 
@@ -36,6 +37,7 @@ export function TutorTab({
   selectedTopic,
   onSelectTopic,
   onSubjectUpdate,
+  onNavigateTab,
   onError,
 }: Props) {
   const [customTopic, setCustomTopic] = useState('');
@@ -280,9 +282,31 @@ export function TutorTab({
                   <span className="q-label">{activeTopicTitle}</span>
                 </div>
               </div>
-              <p className="empty-line">
-                No study notes generated for this topic yet. Click Generate Study Notes on the sticky note to build complete subtopic notes with formulas and figures.
+              <p className="empty-line" style={{ marginBottom: '0.85rem' }}>
+                {subject.materials.length === 0
+                  ? 'Upload your notes or syllabus first in 01 Upload Files, then come back to generate structured study notes.'
+                  : 'No study notes generated for this topic yet. Click below to build complete subtopic explanations with formulas and diagrams.'}
               </p>
+              {subject.materials.length === 0 ? (
+                onNavigateTab && (
+                  <button
+                    type="button"
+                    className="stamp active"
+                    onClick={() => onNavigateTab('materials')}
+                  >
+                    ← Go to 01 Upload Files
+                  </button>
+                )
+              ) : (
+                <button
+                  type="button"
+                  className="stamp active"
+                  onClick={handleGenerateCurrent}
+                  disabled={generating}
+                >
+                  {generating ? 'Writing Study Notes...' : 'Generate Study Notes for This Topic →'}
+                </button>
+              )}
             </div>
           ) : (
             <>
@@ -633,6 +657,16 @@ export function TutorTab({
         {activeNotes && (
           <button type="button" className="note-secondary" onClick={handleCopyNotes}>
             {copied ? 'Copied Notes!' : 'Copy Notes as Markdown'}
+          </button>
+        )}
+
+        {activeNotes && onNavigateTab && (
+          <button
+            type="button"
+            className="note-secondary"
+            onClick={() => onNavigateTab('flashcards')}
+          >
+            Next: Practice Flashcards →
           </button>
         )}
       </aside>
