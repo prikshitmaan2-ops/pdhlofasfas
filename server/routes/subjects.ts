@@ -86,6 +86,27 @@ subjectsRouter.get('/:id', async (req, res) => {
   res.json(subject);
 });
 
+// Restore subject state to current serverless container if /tmp was cold-started
+subjectsRouter.put('/:id/sync', async (req, res) => {
+  try {
+    const id = paramStr(req.params.id);
+    const incoming = req.body?.subject as SubjectWorkspace | undefined;
+    if (!incoming || typeof incoming !== 'object' || incoming.id !== id || !incoming.name) {
+      res.status(400).json({ error: 'Valid subject payload is required.' });
+      return;
+    }
+    const existing = await getSubject(id);
+    if (existing) {
+      res.json({ subject: existing });
+      return;
+    }
+    await saveSubject(incoming);
+    res.json({ subject: incoming });
+  } catch (err) {
+    res.status(500).json({ error: toUserFacingError(err) });
+  }
+});
+
 subjectsRouter.delete('/:id', async (req, res) => {
   try {
     await deleteSubject(paramStr(req.params.id));

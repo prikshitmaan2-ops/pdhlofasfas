@@ -100,7 +100,7 @@ async function runWithGenerationFailover<T>(params: {
     throw new Error('The AI service is temporarily unavailable. Please try again shortly.');
   }
 
-  const timeoutMs = params.timeoutMs ?? 120_000;
+  const timeoutMs = params.timeoutMs ?? (process.env.VERCEL ? 20_000 : 90_000);
   const errors: string[] = [];
 
   for (let tIdx = 0; tIdx < targets.length; tIdx++) {
@@ -199,7 +199,7 @@ export async function generateJson<T>(
   validate?: (parsed: T) => void
 ): Promise<T> {
   const { result } = await runWithGenerationFailover<T>({
-    timeoutMs: 120_000,
+    timeoutMs: process.env.VERCEL ? 22_000 : 90_000,
     runGemini: async (ai, model) => {
       const response = await ai.models.generateContent({
         model,
@@ -250,7 +250,7 @@ async function generateChat(
   messages: Array<{ role: 'user' | 'assistant'; content: string }>
 ): Promise<string> {
   const { result } = await runWithGenerationFailover<string>({
-    timeoutMs: 90_000,
+    timeoutMs: process.env.VERCEL ? 18_000 : 60_000,
     runGemini: async (ai, model) => {
       const response = await ai.models.generateContent({
         model,
@@ -538,14 +538,14 @@ export async function consolidateFormulasWithOpenAI(subject: SubjectWorkspace): 
     throw new Error('Upload notes first so formulas can be extracted and consolidated.');
   }
 
-  // Split long notes into ~28k char chunks so ALL sections (not just start/end) are scanned and even smaller backup APIs succeed
-  const chunkSize = 28000;
+  // Split long notes into ~42k char chunks so ALL sections are scanned quickly within serverless limits
+  const chunkSize = 42000;
   const overlap = 1500;
   const textChunks: string[] = [];
   if (allNotesText.length <= chunkSize) {
     if (allNotesText) textChunks.push(allNotesText);
   } else {
-    for (let pos = 0; pos < allNotesText.length && textChunks.length < 18; pos += chunkSize - overlap) {
+    for (let pos = 0; pos < allNotesText.length && textChunks.length < 12; pos += chunkSize - overlap) {
       textChunks.push(allNotesText.slice(pos, pos + chunkSize));
     }
   }
@@ -571,7 +571,7 @@ STRICT RULES:
 Return JSON: { "formulas": [ { "name": string, "latex": string, "variables": string, "whenToUse": string, "topic": string } ] }.
 In "latex", provide clean KaTeX-compatible LaTeX WITHOUT surrounding $$ or $ delimiters.`;
 
-  const batchSize = 3;
+  const batchSize = 4;
   const collected: ExtractedFormula[] = [];
   for (let i = 0; i < textChunks.length; i += batchSize) {
     const slice = textChunks.slice(i, i + batchSize);

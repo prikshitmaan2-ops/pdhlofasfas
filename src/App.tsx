@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { PublicAppSettings, SubjectWorkspace, SyllabusTopic } from '../shared/types';
-import { api } from './api';
+import { api, forgetSubject, getCachedSubjects, rememberSubjects } from './api';
 import { FlashcardsTab } from './components/FlashcardsTab';
 import { FormulasTab } from './components/FormulasTab';
 import { MaterialsTab } from './components/MaterialsTab';
@@ -30,8 +30,26 @@ export default function App() {
     Promise.all([api.getSettings(), api.listSubjects()])
       .then(([s, subs]) => {
         setSettings(s);
-        setSubjects(subs);
-        if (subs.length > 0) setActiveSubjectId(subs[0].id);
+        if (subs.length > 0) {
+          rememberSubjects(subs);
+          setSubjects(subs);
+          setActiveSubjectId(subs[0].id);
+        } else {
+          const cached = getCachedSubjects();
+          if (cached.length > 0) {
+            setSubjects(cached);
+            setActiveSubjectId(cached[0].id);
+            cached.forEach((sub) => {
+              fetch(`/api/subjects/${sub.id}/sync`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ subject: sub }),
+              }).catch(() => {});
+            });
+          } else {
+            setSubjects(subs);
+          }
+        }
         if (!s.hasGeminiKey || !s.hasGenerationKey) setShowSettings(true);
       })
       .catch((err) => setError((err as Error).message));
@@ -40,6 +58,7 @@ export default function App() {
   const activeSubject = subjects.find((s) => s.id === activeSubjectId) || null;
 
   function updateSubjectInList(updated: SubjectWorkspace) {
+    rememberSubjects([updated]);
     setSubjects((prev) => {
       const exists = prev.some((s) => s.id === updated.id);
       return exists ? prev.map((s) => (s.id === updated.id ? updated : s)) : [updated, ...prev];
@@ -51,6 +70,7 @@ export default function App() {
     if (!newName.trim()) return;
     try {
       const created = await api.createSubject(newName.trim(), newDesc.trim());
+      rememberSubjects([created]);
       setSubjects((prev) => [created, ...prev]);
       setActiveSubjectId(created.id);
       setActiveTab('materials');
@@ -64,6 +84,7 @@ export default function App() {
 
   async function handleDeleteSubject(id: string) {
     try {
+      forgetSubject(id);
       await api.deleteSubject(id);
       setSubjects((prev) => {
         const next = prev.filter((s) => s.id !== id);

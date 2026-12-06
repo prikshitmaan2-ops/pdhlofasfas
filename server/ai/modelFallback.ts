@@ -172,13 +172,15 @@ export async function runGeminiWithFallback<T>(params: {
   }
 
   const candidates = uniqueModels(params.primaryModel, GEMINI_FALLBACK_MODELS);
-  const timeoutMs = params.timeoutMs ?? 90_000;
+  const defaultTimeout = process.env.VERCEL ? 20_000 : 60_000;
+  const timeoutMs = params.timeoutMs ?? defaultTimeout;
+  const maxAttemptsPerKey = process.env.VERCEL ? 2 : candidates.length;
   let lastError: unknown;
   let primaryWasPermanent = false;
 
   for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
     const ai = new GoogleGenAI({ apiKey: keys[keyIdx] });
-    for (let i = 0; i < candidates.length; i++) {
+    for (let i = 0; i < Math.min(candidates.length, maxAttemptsPerKey); i++) {
       const model = candidates[i];
       try {
         const result = await withTimeout(

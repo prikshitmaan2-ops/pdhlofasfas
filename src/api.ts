@@ -10,8 +10,81 @@ import {
   TutorSession,
 } from '../shared/types';
 
-async function request<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(url, options);
+const SUBJECT_CACHE_KEY = 'studycopilot:subjects_cache_v1';
+const subjectCache = new Map<string, SubjectWorkspace>();
+
+function loadCacheFromStorage() {
+  if (subjectCache.size > 0 || typeof window === 'undefined') return;
+  try {
+    const raw = window.localStorage.getItem(SUBJECT_CACHE_KEY);
+    if (!raw) return;
+    const list = JSON.parse(raw) as SubjectWorkspace[];
+    if (Array.isArray(list)) {
+      for (const s of list) {
+        if (s?.id) subjectCache.set(s.id, s);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function rememberSubjects(list: SubjectWorkspace[]) {
+  for (const s of list) {
+    if (s?.id) subjectCache.set(s.id, s);
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(SUBJECT_CACHE_KEY, JSON.stringify(Array.from(subjectCache.values())));
+    } catch {
+      // ignore localStorage quota overflow on very large textbooks
+    }
+  }
+}
+
+export function forgetSubject(id: string) {
+  subjectCache.delete(id);
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(SUBJECT_CACHE_KEY, JSON.stringify(Array.from(subjectCache.values())));
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function getCachedSubjects(): SubjectWorkspace[] {
+  loadCacheFromStorage();
+  return Array.from(subjectCache.values());
+}
+
+async function syncSubjectToServer(subject: SubjectWorkspace): Promise<boolean> {
+  try {
+    const res = await fetch(`/api/subjects/${subject.id}/sync`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subject }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function request<T>(url: string, options?: RequestInit, allowSyncRetry = true): Promise<T> {
+  loadCacheFromStorage();
+  let res = await fetch(url, options);
+
+  // Transparently restore ephemeral serverless /tmp state on Vercel if container recycled
+  if (res.status === 404 && allowSyncRetry) {
+    const match = url.match(/^\/api\/subjects\/([^/]+)\//);
+    const subjectId = match?.[1];
+    const cached = subjectId ? subjectCache.get(subjectId) : undefined;
+    if (cached && (await syncSubjectToServer(cached))) {
+      res = await fetch(url, options);
+    }
+  }
+
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const serverMsg = (data as { error?: string }).error;
@@ -24,7 +97,18 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
     }
     throw new Error('Something went wrong while contacting the server. Please try again.');
   }
-  return data as T;
+  const typed = data as T;
+  if (typed && typeof typed === 'object') {
+    const obj = typed as Record<string, unknown>;
+    if (Array.isArray(typed)) {
+      if (url === '/api/subjects') rememberSubjects(typed as unknown as SubjectWorkspace[]);
+    } else if (obj.subject && typeof obj.subject === 'object') {
+      rememberSubjects([obj.subject as SubjectWorkspace]);
+    } else if (url === '/api/subjects' && obj.id) {
+      rememberSubjects([typed as unknown as SubjectWorkspace]);
+    }
+  }
+  return typed;
 }
 
 const MAX_UPLOAD_CHUNK_BYTES = 3.2 * 1024 * 1024;
