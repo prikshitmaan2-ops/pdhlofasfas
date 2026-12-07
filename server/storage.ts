@@ -196,7 +196,7 @@ export function parseApiKeyList(raw: string | undefined): string[] {
     new Set(
       raw
         .split(/[\r\n,;]+/)
-        .map((k) => k.trim())
+        .map((k) => k.trim().replace(/^["']|["']$/g, '').trim())
         .filter(Boolean)
     )
   );
@@ -215,9 +215,11 @@ function collectEnvKeys(prefix: string): string[] {
     process.env[`${prefix}_API_KEY`],
     process.env[`${prefix}_API`],
   ];
-  for (let i = 1; i <= 6; i++) {
+  for (let i = 1; i <= 10; i++) {
     rawList.push(process.env[`${prefix}_API_KEY_${i}`]);
+    rawList.push(process.env[`${prefix}_API_KEY${i}`]);
     rawList.push(process.env[`${prefix}_API_${i}`]);
+    rawList.push(process.env[`${prefix}_API${i}`]);
   }
   return Array.from(new Set(rawList.flatMap((v) => parseApiKeyList(v))));
 }
