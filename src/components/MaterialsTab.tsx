@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { MaterialCategory, SubjectWorkspace, UploadedMaterial } from '../../shared/types';
 import { api } from '../api';
 import { MathMarkdown } from './MathMarkdown';
+import { OnboardingEmpty } from './OnboardingEmpty';
 
 interface Props {
   subject: SubjectWorkspace;
@@ -65,6 +66,11 @@ export function MaterialsTab({ subject, onSubjectUpdate, onNextStep, onError }: 
   const [reextractingId, setReextractingId] = useState<string | null>(null);
   const [previewMaterial, setPreviewMaterial] = useState<UploadedMaterial | null>(null);
   const [notice, setNotice] = useState('');
+  const [showUploader, setShowUploader] = useState(false);
+
+  if (subject.materials.length === 0 && !showUploader) {
+    return <OnboardingEmpty onAction={() => setShowUploader(true)} />;
+  }
 
   function handleFilesSelected(picked: File[]) {
     setFiles(picked);
@@ -164,15 +170,15 @@ export function MaterialsTab({ subject, onSubjectUpdate, onNextStep, onError }: 
   }
 
   return (
-    <div className="workspace">
+    <div className={subject.materials.length > 0 ? 'workspace' : undefined}>
       <section className="sheet">
         <div className="q">
           <div className="q-head">
             <div className="q-title">
               <span className="q-num">1.</span>
-              <span className="q-label">Select Document Category</span>
+              <span className="q-label">Select document category</span>
             </div>
-            <span className="q-meta">Pick type → Attach file → Click Extract on right</span>
+            <span className="q-meta">Type, file, then extract</span>
           </div>
           <div className="stamps" role="group" aria-label="Material type">
             {(['syllabus', 'notes', 'past_paper'] as MaterialCategory[]).map((cat) => (
@@ -187,19 +193,19 @@ export function MaterialsTab({ subject, onSubjectUpdate, onNextStep, onError }: 
               </button>
             ))}
           </div>
-          <p className="muted" style={{ margin: '0.55rem 0 0', fontSize: '0.86rem' }}>
-            <strong>{CATEGORY_LABELS[category]}:</strong> {CATEGORY_HINTS[category]} — don&apos;t worry if you mis-pick, StudyCopilot auto-checks and lets you change it below.
+          <p className="muted" style={{ margin: '8px 0 0', fontSize: '0.9375rem' }}>
+            <strong>{CATEGORY_LABELS[category]}:</strong> {CATEGORY_HINTS[category]}. StudyCopilot auto-checks and lets you adjust anytime.
           </p>
         </div>
 
         {notice && (
-          <div className="guide-strip" role="status" style={{ marginBottom: '1rem' }}>
+          <div className="guide-strip" role="status" style={{ marginBottom: '16px' }}>
             <div className="row">
-              <span className="mark-tag hl">AUTO-CHECK</span>
-              <span style={{ fontSize: '0.9rem' }}>{notice}</span>
+              <span className="mark-tag">Auto-check</span>
+              <span style={{ fontSize: '0.9375rem' }}>{notice}</span>
             </div>
-            <button type="button" className="stamp" onClick={() => setNotice('')}>
-              OK
+            <button type="button" className="btn-ghost" onClick={() => setNotice('')}>
+              Dismiss
             </button>
           </div>
         )}
@@ -208,12 +214,12 @@ export function MaterialsTab({ subject, onSubjectUpdate, onNextStep, onError }: 
           <div className="q-head">
             <div className="q-title">
               <span className="q-num">2.</span>
-              <span className="q-label">Upload PDF, Handwritten Photo, or Markdown</span>
+              <span className="q-label">Upload PDF, handwritten photo, or Markdown</span>
             </div>
           </div>
           <form onSubmit={handleFileUpload}>
             <label className="file-drop">
-              <span className="q-meta" style={{ display: 'block', marginBottom: '0.45rem' }}>
+              <span className="q-meta" style={{ display: 'block', marginBottom: '8px' }}>
                 Accepted: .pdf, .png, .jpg, .jpeg, .webp, .txt, .md
               </span>
               <input
@@ -224,7 +230,7 @@ export function MaterialsTab({ subject, onSubjectUpdate, onNextStep, onError }: 
               />
             </label>
             {files.length > 0 && (
-              <p className="q-meta" style={{ marginTop: '0.6rem' }}>
+              <p className="muted" style={{ marginTop: '8px', fontSize: '0.875rem' }}>
                 Queued ({files.length}): {files.map((f) => f.name).join(', ')}
               </p>
             )}
@@ -235,16 +241,16 @@ export function MaterialsTab({ subject, onSubjectUpdate, onNextStep, onError }: 
           <div className="q-head">
             <div className="q-title">
               <span className="q-num">3.</span>
-              <span className="q-label">Or Paste Raw Text / Syllabus Excerpt</span>
+              <span className="q-label">Or paste raw text</span>
             </div>
           </div>
           <form onSubmit={handlePasteSubmit}>
             <input
               className="line"
-              placeholder="Document title (e.g. Unit 3 Notes or 2024 Paper)"
+              placeholder="Document title (e.g. Unit 3 notes or 2024 paper)"
               value={pasteTitle}
               onChange={(e) => setPasteTitle(e.target.value)}
-              style={{ marginBottom: '0.85rem' }}
+              style={{ marginBottom: '16px' }}
             />
             <textarea
               className="exam-textarea"
@@ -253,34 +259,58 @@ export function MaterialsTab({ subject, onSubjectUpdate, onNextStep, onError }: 
               onChange={(e) => setPasteText(e.target.value)}
             />
           </form>
+
+          {subject.materials.length === 0 && (
+            <div className="row" style={{ marginTop: '24px', justifyContent: 'space-between' }}>
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => setShowUploader(false)}
+              >
+                ← Back
+              </button>
+              <button
+                type="button"
+                className="btn-cta"
+                disabled={uploading || !canSubmit}
+                onClick={handlePrimaryExtract}
+              >
+                {uploading
+                  ? 'Extracting...'
+                  : files.length > 0
+                    ? `Upload & extract ${files.length} file${files.length === 1 ? '' : 's'}`
+                    : pasteText.trim()
+                      ? 'Save pasted text'
+                      : 'Select a file or paste text'}
+              </button>
+            </div>
+          )}
         </div>
 
-        <div className="q">
-          <div className="q-head">
-            <div className="q-title">
-              <span className="q-num">4.</span>
-              <span className="q-label">Extracted Library</span>
+        {subject.materials.length > 0 && (
+          <div className="q">
+            <div className="q-head">
+              <div className="q-title">
+                <span className="q-num">4.</span>
+                <span className="q-label">Uploaded files</span>
+              </div>
+              <span className="q-meta">{subject.materials.length} files</span>
             </div>
-            <span className="q-meta">{subject.materials.length} items</span>
-          </div>
 
-          {subject.materials.length === 0 ? (
-            <p className="empty-line">No source sheets extracted yet.</p>
-          ) : (
             <ol className="toc">
               {subject.materials.map((m, idx) => (
                 <li key={m.id} className="toc-item" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
-                  <div style={{ display: 'flex', gap: '0.75rem', flex: '1 1 260px', minWidth: 0 }}>
+                  <div style={{ display: 'flex', gap: '12px', flex: '1 1 260px', minWidth: 0 }}>
                     <span className="toc-roman">{toRoman(idx + 1)}.</span>
                     <div style={{ minWidth: 0 }}>
-                      <div className="row" style={{ marginBottom: '0.25rem' }}>
+                      <div className="row" style={{ marginBottom: '4px' }}>
                         <strong>{m.fileName}</strong>
-                        <span className="mark-tag hl">{CATEGORY_LABELS[m.category]}</span>
+                        <span className="mark-tag">{CATEGORY_LABELS[m.category]}</span>
                         <span className="q-meta">
                           {m.extractedText.length.toLocaleString()} chars
                         </span>
                       </div>
-                      <div className="muted" style={{ fontSize: '0.86rem' }}>
+                      <div className="muted" style={{ fontSize: '0.875rem' }}>
                         {m.extractedStructure?.summary || `${m.extractedText.slice(0, 140)}...`}
                       </div>
                     </div>
@@ -289,25 +319,25 @@ export function MaterialsTab({ subject, onSubjectUpdate, onNextStep, onError }: 
                     <select
                       aria-label={`Document type for ${m.fileName}`}
                       className="exam-select"
-                      style={{ width: 'auto', padding: '0.25rem 0.5rem', fontSize: '0.78rem' }}
+                      style={{ width: 'auto', padding: '6px 8px', fontSize: '0.875rem' }}
                       value={m.category}
                       onChange={(e) => handleChangeCategory(m.id, e.target.value as MaterialCategory)}
                     >
                       <option value="syllabus">Syllabus</option>
                       <option value="notes">Notes</option>
-                      <option value="past_paper">Past Paper</option>
+                      <option value="past_paper">Past paper</option>
                     </select>
-                    <button type="button" className="stamp" onClick={() => setPreviewMaterial(m)}>
+                    <button type="button" className="btn-ghost" onClick={() => setPreviewMaterial(m)}>
                       Inspect
                     </button>
                     {m.mimeType !== 'text/plain' && (
                       <button
                         type="button"
-                        className="stamp"
+                        className="btn-ghost"
                         disabled={reextractingId === m.id}
                         onClick={() => handleReextract(m.id)}
                       >
-                        {reextractingId === m.id ? 'Re-extracting...' : 'Re-extract Full'}
+                        {reextractingId === m.id ? 'Re-extracting...' : 'Re-extract'}
                       </button>
                     )}
                     <button
@@ -321,63 +351,46 @@ export function MaterialsTab({ subject, onSubjectUpdate, onNextStep, onError }: 
                 </li>
               ))}
             </ol>
-          )}
-        </div>
+          </div>
+        )}
       </section>
 
-      <aside className="note">
-        <p className="note-title">Extraction Docket</p>
-        <ul className="note-list">
-          <li className="note-row">
-            <span className="note-key">Target Type</span>
-            <span className="note-val">{CATEGORY_LABELS[category]}</span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Queued</span>
-            <span className="note-val">
-              {files.length > 0
-                ? `${files.length} file(s)`
-                : pasteText.trim()
-                  ? 'Pasted text'
-                  : 'None'}
-            </span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Syllabus / Notes</span>
-            <span className="note-val">
-              {syllabusCount} / {notesCount}
-            </span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Past Papers</span>
-            <span className="note-val">{paperCount}</span>
-          </li>
-        </ul>
-        <button
-          type="button"
-          className="go"
-          disabled={uploading || !canSubmit}
-          onClick={handlePrimaryExtract}
-        >
-          {uploading
-            ? 'Extracting...'
-            : files.length > 0
-              ? `Extract ${files.length} File(s)`
-              : pasteText.trim()
-                ? 'Extract Pasted Text'
-                : 'Select File or Paste'}
-        </button>
-
-        {subject.materials.length > 0 && onNextStep && (
+      {subject.materials.length > 0 && (
+        <aside className="note" aria-label="Next action">
+          <p className="note-title">Next step</p>
+          <ul className="note-list">
+            <li className="note-row">
+              <span className="note-key">Syllabus files</span>
+              <span className="note-val">{syllabusCount}</span>
+            </li>
+            <li className="note-row">
+              <span className="note-key">Note files</span>
+              <span className="note-val">{notesCount}</span>
+            </li>
+            <li className="note-row">
+              <span className="note-key">Past papers</span>
+              <span className="note-val">{paperCount}</span>
+            </li>
+          </ul>
           <button
             type="button"
-            className="note-secondary"
-            onClick={onNextStep}
+            className="go"
+            disabled={uploading || (!canSubmit && !onNextStep)}
+            onClick={() => {
+              if (canSubmit) handlePrimaryExtract();
+              else onNextStep?.();
+            }}
           >
-            Next Step: Map Syllabus →
+            {uploading
+              ? 'Extracting...'
+              : files.length > 0
+                ? `Extract ${files.length} file${files.length === 1 ? '' : 's'}`
+                : pasteText.trim()
+                  ? 'Extract pasted text'
+                  : 'Next: Map syllabus →'}
           </button>
-        )}
-      </aside>
+        </aside>
+      )}
 
       {previewMaterial && (
         <div className="modal-backdrop">

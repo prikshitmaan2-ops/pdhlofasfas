@@ -1,7 +1,9 @@
+import { ChevronDown, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
 import { SubjectWorkspace, SyllabusTopic } from '../../shared/types';
 import { api } from '../api';
 import { MathMarkdown } from './MathMarkdown';
+import { OnboardingEmpty, StatusBadge, toSentenceCaseText } from './OnboardingEmpty';
 
 interface Props {
   subject: SubjectWorkspace;
@@ -40,15 +42,32 @@ export function SyllabusTab({
   onError,
 }: Props) {
   const [loading, setLoading] = useState(false);
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+
+  if (subject.materials.length === 0) {
+    return <OnboardingEmpty onAction={onGoToMaterials} />;
+  }
 
   const topics = subject.syllabusTopics;
   const coveredCount = topics.filter((t) => t.coverageStatus === 'covered').length;
   const partialCount = topics.filter((t) => t.coverageStatus === 'partial').length;
   const uncoveredCount = topics.filter((t) => t.coverageStatus === 'not_covered').length;
+  const foundCount = coveredCount + partialCount;
   const masteredCount = topics.filter((t) => t.userMastered).length;
   const coveragePct = topics.length
     ? Math.round(((coveredCount + partialCount * 0.5) / topics.length) * 100)
     : 0;
+
+  const focusTopic =
+    topics.find((t) => t.coverageStatus === 'not_covered') ||
+    topics.find((t) => t.coverageStatus === 'partial') ||
+    topics.find((t) => !t.userMastered) ||
+    topics[0] ||
+    null;
+
+  function toggleExpanded(id: string) {
+    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  }
 
   async function handleAnalyze() {
     setLoading(true);
@@ -71,6 +90,24 @@ export function SyllabusTab({
     }
   }
 
+  if (topics.length === 0) {
+    return (
+      <OnboardingEmpty
+        heading="Map your syllabus against your notes"
+        description="Your files are uploaded. Build your topic checklist now to see which chapters are covered and what is missing."
+        actionLabel={loading ? 'Mapping syllabus...' : 'Map syllabus vs notes'}
+        onAction={handleAnalyze}
+        showStepsStrip={false}
+        bubble="Step 2 of 3. Let's map topics!"
+      />
+    );
+  }
+
+  const summaryHeadline =
+    uncoveredCount === 0 && partialCount === 0
+      ? `All ${topics.length} ${topics.length === 1 ? 'topic' : 'topics'} found in your notes`
+      : `${foundCount} of ${topics.length} ${topics.length === 1 ? 'topic' : 'topics'} found in your notes`;
+
   return (
     <div className="workspace">
       <section className="sheet">
@@ -78,32 +115,43 @@ export function SyllabusTab({
           <div className="q-head">
             <div className="q-title">
               <span className="q-num">1.</span>
-              <span className="q-label">Curriculum Readiness Summary</span>
-            </div>
-            <span className="q-meta">{coveragePct}% notes coverage</span>
-          </div>
-
-          <div className="stat-strip">
-            <div className="stat-cell">
-              <div className="stat-big">{coveragePct}%</div>
-              <div className="stat-cap">Notes Match</div>
-            </div>
-            <div className="stat-cell">
-              <div className="stat-big">
-                {coveredCount} / {partialCount} / {uncoveredCount}
-              </div>
-              <div className="stat-cap">Covered / Partial / Missing</div>
-            </div>
-            <div className="stat-cell">
-              <div className="stat-big">
-                {masteredCount} / {topics.length}
-              </div>
-              <div className="stat-cap">Marked Learned</div>
+              <span className="q-label">Coverage summary</span>
             </div>
           </div>
 
-          <div className="meter-bar" aria-label={`Coverage ${coveragePct}%`}>
-            <div className="meter-fill" style={{ width: `${coveragePct}%` }} />
+          <div className="summary-panel">
+            <p className="summary-headline">{summaryHeadline}</p>
+
+            <div className="meter-bar" aria-label={`Coverage ${coveragePct}%`}>
+              <div className="meter-fill" style={{ width: `${coveragePct}%` }} />
+            </div>
+
+            <div className="summary-stats-line">
+              <span>
+                <strong>{coveredCount}</strong> fully covered
+              </span>
+              <span>
+                <strong>{partialCount}</strong> partly covered
+              </span>
+              <span style={{ color: uncoveredCount > 0 ? 'var(--red)' : undefined }}>
+                <strong>{uncoveredCount}</strong> missing
+              </span>
+            </div>
+
+            <div className="summary-meta-line">
+              <span>
+                {masteredCount} of {topics.length} learned so far
+              </span>
+              <button
+                type="button"
+                className="link-btn"
+                onClick={handleAnalyze}
+                disabled={loading}
+              >
+                <RefreshCw size={14} aria-hidden="true" />
+                <span>{loading ? 'Re-analyzing...' : 'Re-analyze coverage'}</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -111,55 +159,44 @@ export function SyllabusTab({
           <div className="q-head">
             <div className="q-title">
               <span className="q-num">2.</span>
-              <span className="q-label">Syllabus Checklist</span>
+              <span className="q-label">Syllabus checklist</span>
             </div>
             <span className="q-meta">{topics.length} topics</span>
           </div>
 
-          {topics.length === 0 ? (
-            <div>
-              <p className="empty-line" style={{ marginBottom: '0.85rem' }}>
-                {subject.materials.length === 0
-                  ? 'Upload your syllabus or notes first in 01 Upload Files, then come back here to map your chapters.'
-                  : 'Your files are uploaded! Click below to automatically build your topic checklist and see what your notes cover.'}
-              </p>
-              {subject.materials.length === 0 ? (
-                onGoToMaterials && (
-                  <button type="button" className="stamp active" onClick={onGoToMaterials}>
-                    ← Go to 01 Upload Files First
-                  </button>
-                )
-              ) : (
-                <button
-                  type="button"
-                  className="stamp active"
-                  onClick={handleAnalyze}
-                  disabled={loading}
-                >
-                  {loading ? 'Mapping Syllabus...' : 'Map Syllabus vs Notes Now →'}
-                </button>
-              )}
-            </div>
-          ) : (
-            <ol className="toc">
-              {topics.map((topic, idx) => {
-                const statusLabel =
-                  topic.coverageStatus === 'covered'
-                    ? 'COVERED'
-                    : topic.coverageStatus === 'partial'
-                      ? 'PARTIAL'
-                      : 'MISSING';
-                const tagClass =
-                  topic.coverageStatus === 'covered'
-                    ? 'hl'
-                    : topic.coverageStatus === 'not_covered'
-                      ? 'red'
-                      : '';
+          <ol className="topic-stack" style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+            {topics.map((topic, idx) => {
+              const isExpanded = Boolean(expandedIds[topic.id]);
+              const isAttentionRow = focusTopic?.id === topic.id;
+              const badgeStatus: 'covered' | 'partial' | 'missing' =
+                topic.coverageStatus === 'covered'
+                  ? 'covered'
+                  : topic.coverageStatus === 'partial'
+                    ? 'partial'
+                    : 'missing';
 
-                return (
-                  <li key={topic.id} className="toc-item" style={{ flexDirection: 'column', gap: '0.55rem' }}>
-                    <div className="between" style={{ width: '100%' }}>
-                      <label className="tick" style={{ flex: '1 1 260px' }}>
+              const rawSubtopics = topic.subtopics.flatMap((s) =>
+                s
+                  .split(/\s*·\s*/)
+                  .map((part) => toSentenceCaseText(part))
+                  .filter(Boolean)
+              );
+
+              const oneLineSummary =
+                rawSubtopics[0] ||
+                (topic.missingGaps ? toSentenceCaseText(topic.missingGaps) : '') ||
+                (topic.evidenceFromNotes ? toSentenceCaseText(topic.evidenceFromNotes) : '') ||
+                'Open to see subtopics and note coverage';
+
+              return (
+                <li key={topic.id} className="topic-card">
+                  <div className="topic-row-top">
+                    <div className="topic-row-main">
+                      <label
+                        className="tick"
+                        style={{ paddingTop: '2px' }}
+                        aria-label={`Mark ${topic.title} as learned`}
+                      >
                         <input
                           type="checkbox"
                           checked={topic.userMastered}
@@ -168,87 +205,100 @@ export function SyllabusTab({
                         <span className="tick-box" aria-hidden="true">
                           {topic.userMastered ? '✓' : ''}
                         </span>
-                        <span className="toc-roman">{toRoman(idx + 1)}.</span>
-                        <span className="tick-text">
-                          <strong>{topic.title}</strong>
-                        </span>
                       </label>
 
-                      <div className="row">
-                        <span className="mark-tag">{topic.unit}</span>
-                        <span className={`mark-tag ${tagClass}`}>{statusLabel}</span>
-                        <span className="q-meta">{topic.confidenceScore}%</span>
-                        <button
-                          type="button"
-                          className="stamp active"
-                          onClick={() => onLearnTopic(topic)}
-                        >
-                          Study Notes →
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        className="topic-trigger"
+                        aria-expanded={isExpanded}
+                        aria-controls={`topic-panel-${topic.id}`}
+                        onClick={() => toggleExpanded(topic.id)}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div className="topic-title-line">
+                            <span className="toc-roman">{toRoman(idx + 1)}.</span>
+                            <span className="topic-name">{topic.title}</span>
+                          </div>
+                          <p className="topic-oneline">{oneLineSummary}</p>
+                        </div>
+                        <ChevronDown
+                          size={18}
+                          className={`topic-chevron ${isExpanded ? 'open' : ''}`}
+                          aria-hidden="true"
+                        />
+                      </button>
                     </div>
 
-                    {topic.subtopics.length > 0 && (
-                      <div className="q-meta" style={{ paddingLeft: '2.6rem' }}>
-                        Subtopics: {topic.subtopics.join(' · ')}
+                    <div className="topic-row-actions">
+                      <span className="mark-tag">{topic.unit}</span>
+                      <StatusBadge status={badgeStatus} />
+                      <button
+                        type="button"
+                        className={isAttentionRow ? 'btn-row-primary' : 'btn-ghost'}
+                        onClick={() => onLearnTopic(topic)}
+                      >
+                        {isAttentionRow ? 'Study notes →' : 'Study notes'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div
+                    id={`topic-panel-${topic.id}`}
+                    className={`accordion-grid ${isExpanded ? 'open' : ''}`}
+                    aria-hidden={!isExpanded}
+                  >
+                    <div className="accordion-inner">
+                      <div className="topic-details">
+                        {rawSubtopics.length > 0 && (
+                          <div>
+                            <span className="q-meta">Subtopics</span>
+                            <ul className="subtopic-list">
+                              {rawSubtopics.map((item, sIdx) => (
+                                <li key={sIdx}>{item}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                        {topic.evidenceFromNotes && (
+                          <p className="topic-detail-copy">
+                            <strong>Found in your notes:</strong>{' '}
+                            <MathMarkdown inline content={topic.evidenceFromNotes} />
+                          </p>
+                        )}
+
+                        {topic.missingGaps && (
+                          <p className="topic-detail-copy" style={{ color: 'var(--red)' }}>
+                            <strong>Missing from notes:</strong>{' '}
+                            <MathMarkdown inline content={topic.missingGaps} />
+                          </p>
+                        )}
                       </div>
-                    )}
-
-                    {topic.evidenceFromNotes && (
-                      <p style={{ margin: 0, paddingLeft: '2.6rem', fontSize: '0.9rem' }}>
-                        <strong>Notes evidence:</strong>{' '}
-                        <MathMarkdown inline content={topic.evidenceFromNotes} />
-                      </p>
-                    )}
-
-                    {topic.missingGaps && (
-                      <p style={{ margin: 0, paddingLeft: '2.6rem', fontSize: '0.9rem', color: 'var(--red)' }}>
-                        <strong>Missing gaps:</strong>{' '}
-                        <MathMarkdown inline content={topic.missingGaps} />
-                      </p>
-                    )}
-                  </li>
-                );
-              })}
-            </ol>
-          )}
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
         </div>
       </section>
 
-      <aside className="note">
-        <p className="note-title">Coverage Audit</p>
-        <ul className="note-list">
-          <li className="note-row">
-            <span className="note-key">Topics</span>
-            <span className="note-val">{topics.length}</span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Readiness</span>
-            <span className="note-val">{coveragePct}%</span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Missing</span>
-            <span className="note-val">{uncoveredCount}</span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Learned</span>
-            <span className="note-val">
-              {masteredCount}/{topics.length}
-            </span>
-          </li>
-        </ul>
-        <button type="button" className="go" onClick={handleAnalyze} disabled={loading}>
-          {loading
-            ? 'Mapping...'
-            : topics.length
-              ? 'Re-Analyze Coverage'
-              : 'Map Syllabus vs Notes'}
+      <aside className="note" aria-label="Recommended next step">
+        <p className="note-title">Next step</p>
+        <p style={{ margin: '0 0 16px', fontSize: '0.95rem', lineHeight: 1.5 }}>
+          {focusTopic
+            ? focusTopic.coverageStatus === 'not_covered'
+              ? `Fill the gap first: read notes for "${focusTopic.title}".`
+              : `Up next: study "${focusTopic.title}" and check it off as learned.`
+            : 'Open Study notes to generate clear chapter explanations.'}
+        </p>
+        <button
+          type="button"
+          className="go"
+          onClick={() => (focusTopic ? onLearnTopic(focusTopic) : onGoToNotes?.())}
+        >
+          Study next topic →
         </button>
-        {topics.length > 0 && onGoToNotes && (
-          <button type="button" className="note-secondary" onClick={onGoToNotes}>
-            Next Step: Study Notes →
-          </button>
-        )}
       </aside>
     </div>
   );

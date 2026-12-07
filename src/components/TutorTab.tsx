@@ -1,8 +1,10 @@
+import { ChevronDown, Copy, RefreshCw } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { SubjectWorkspace, SubtopicNote, SyllabusTopic, TopicStudyNotes } from '../../shared/types';
+import { NotesFollowUp, SubjectWorkspace, SubtopicNote, SyllabusTopic, TopicStudyNotes } from '../../shared/types';
 import { api } from '../api';
 import { DiagramFigure } from './DiagramFigure';
 import { MathMarkdown } from './MathMarkdown';
+import { OnboardingEmpty, StatusBadge } from './OnboardingEmpty';
 
 interface Props {
   subject: SubjectWorkspace;
@@ -47,8 +49,71 @@ export function TutorTab({
   // Per-subtopic follow-up inputs & quoted snippets
   const [followUpInputs, setFollowUpInputs] = useState<Record<string, string>>({});
   const [quotedSnippets, setQuotedSnippets] = useState<Record<string, string>>({});
+  const [minimizedFollowUps, setMinimizedFollowUps] = useState<Record<string, boolean>>({});
   const [askingKey, setAskingKey] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+
+  function toggleFollowUpMinimized(id: string) {
+    setMinimizedFollowUps((prev) => ({ ...prev, [id]: !prev[id] }));
+  }
+
+  function setFollowUpsGroupMinimized(items: NotesFollowUp[], minimize: boolean) {
+    setMinimizedFollowUps((prev) => {
+      const next = { ...prev };
+      for (const item of items) next[item.id] = minimize;
+      return next;
+    });
+  }
+
+  function renderFollowUpItems(items: NotesFollowUp[]) {
+    return (
+      <div className="followup-list">
+        {items.map((fu) => {
+          const isMinimized = Boolean(minimizedFollowUps[fu.id]);
+          return (
+            <div key={fu.id} className="followup-item">
+              {fu.quotedSnippet && (
+                <div className="q-meta" style={{ marginBottom: '4px' }}>
+                  Re: {fu.quotedSnippet}
+                </div>
+              )}
+              <button
+                type="button"
+                className="followup-toggle"
+                aria-expanded={!isMinimized}
+                aria-controls={`followup-answer-${fu.id}`}
+                onClick={() => toggleFollowUpMinimized(fu.id)}
+              >
+                <div className="followup-q">
+                  <strong>Q:</strong> <MathMarkdown inline content={fu.question} />
+                </div>
+                <span className="followup-toggle-hint">
+                  <span>{isMinimized ? 'Show answer' : 'Minimize'}</span>
+                  <ChevronDown
+                    size={15}
+                    className={`topic-chevron ${!isMinimized ? 'open' : ''}`}
+                    style={{ marginTop: 0 }}
+                    aria-hidden="true"
+                  />
+                </span>
+              </button>
+              <div
+                id={`followup-answer-${fu.id}`}
+                className={`accordion-grid ${!isMinimized ? 'open' : ''}`}
+                aria-hidden={isMinimized}
+              >
+                <div className="accordion-inner">
+                  <div className="followup-a">
+                    <MathMarkdown content={fu.answer} />
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
 
   const activeTopicId =
     selectedTopic?.id || (customTopic.trim() ? `custom:${customTopic.trim()}` : 'general');
@@ -175,24 +240,42 @@ export function TutorTab({
   const figuresCount =
     activeNotes?.subtopicNotes.filter((s) => Boolean(s.figure)).length || 0;
 
+  if (subject.materials.length === 0) {
+    return <OnboardingEmpty onAction={() => onNavigateTab?.('materials')} />;
+  }
+
   return (
-    <div className="workspace">
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '2rem', minWidth: 0 }}>
+    <div className={activeNotes ? 'workspace' : undefined}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '24px', minWidth: 0 }}>
         <section className="sheet">
           <div className="q">
             <div className="q-head">
               <div className="q-title">
                 <span className="q-num">1.</span>
-                <span className="q-label">Topics &amp; Study Booklet Coverage</span>
+                <span className="q-label">Topics and study booklet</span>
               </div>
-              <span className="q-meta">
-                {subject.syllabusTopics.length - pendingTopics.length}/
-                {subject.syllabusTopics.length} topics have notes
-              </span>
+              <div className="row">
+                <span className="q-meta">
+                  {subject.syllabusTopics.length - pendingTopics.length} of{' '}
+                  {subject.syllabusTopics.length} ready
+                </span>
+                {pendingTopics.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={handleGenerateAllPending}
+                    disabled={generating}
+                  >
+                    {batchProgress
+                      ? `Generating ${batchProgress.done} of ${batchProgress.total}...`
+                      : `Generate all (${pendingTopics.length})`}
+                  </button>
+                )}
+              </div>
             </div>
 
             {subject.syllabusTopics.length > 0 && (
-              <ol className="toc" style={{ marginBottom: '1rem' }}>
+              <ol className="toc" style={{ marginBottom: '16px' }}>
                 {subject.syllabusTopics.map((t, idx) => {
                   const hasNotes = Boolean(notesMap[t.id]);
                   const isActive = selectedTopic?.id === t.id;
@@ -203,11 +286,12 @@ export function TutorTab({
                       style={{
                         justifyContent: 'space-between',
                         flexWrap: 'wrap',
+                        borderLeft: isActive ? '4px solid var(--hl)' : '4px solid transparent',
                         background: isActive
-                          ? 'color-mix(in srgb, var(--hl) 26%, transparent)'
+                          ? 'color-mix(in srgb, var(--ink) 6%, var(--sheet))'
                           : 'transparent',
-                        paddingLeft: '0.45rem',
-                        paddingRight: '0.45rem',
+                        paddingLeft: '12px',
+                        paddingRight: '8px',
                       }}
                     >
                       <button
@@ -222,18 +306,17 @@ export function TutorTab({
                           padding: 0,
                           textAlign: 'left',
                           display: 'flex',
-                          gap: '0.65rem',
+                          gap: '10px',
                           alignItems: 'baseline',
                           flex: '1 1 240px',
                         }}
                       >
                         <span className="toc-roman">{toRoman(idx + 1)}.</span>
                         <div>
-                          <strong className={isActive ? 'hl-underline' : ''}>{t.title}</strong>
+                          <strong>{t.title}</strong>
                           {t.subtopics.length > 0 && (
-                            <div className="q-meta" style={{ marginTop: '0.15rem' }}>
-                              {t.subtopics.length} subtopics: {t.subtopics.slice(0, 3).join(', ')}
-                              {t.subtopics.length > 3 ? '...' : ''}
+                            <div className="muted" style={{ fontSize: '0.875rem', marginTop: '2px' }}>
+                              {t.subtopics.length} subtopics
                             </div>
                           )}
                         </div>
@@ -241,9 +324,11 @@ export function TutorTab({
 
                       <div className="row">
                         <span className="mark-tag">{t.unit}</span>
-                        <span className={`mark-tag ${hasNotes ? 'hl' : ''}`}>
-                          {hasNotes ? 'NOTES READY' : 'PENDING'}
-                        </span>
+                        {hasNotes ? (
+                          <StatusBadge status="covered" label="Notes ready" />
+                        ) : (
+                          <span className="mark-tag">Pending</span>
+                        )}
                       </div>
                     </li>
                   );
@@ -255,14 +340,14 @@ export function TutorTab({
               <label
                 className="q-meta"
                 htmlFor="notes-custom-topic"
-                style={{ display: 'block', marginBottom: '0.25rem' }}
+                style={{ display: 'block', marginBottom: '4px' }}
               >
-                Or write any custom topic for full study notes
+                Or enter any custom topic
               </label>
               <input
                 id="notes-custom-topic"
                 className="line"
-                placeholder="e.g. Laplace Transforms or Neural Network Backpropagation"
+                placeholder="e.g. Laplace transforms or gradient descent"
                 value={customTopic}
                 onChange={(e) => {
                   setCustomTopic(e.target.value);
@@ -282,31 +367,17 @@ export function TutorTab({
                   <span className="q-label">{activeTopicTitle}</span>
                 </div>
               </div>
-              <p className="empty-line" style={{ marginBottom: '0.85rem' }}>
-                {subject.materials.length === 0
-                  ? 'Upload your notes or syllabus first in 01 Upload Files, then come back to generate structured study notes.'
-                  : 'No study notes generated for this topic yet. Click below to build complete subtopic explanations with formulas and diagrams.'}
+              <p className="muted" style={{ marginBottom: '24px', maxWidth: '65ch' }}>
+                No study notes generated for this topic yet. Generate plain-language explanations, worked examples, and key formulas.
               </p>
-              {subject.materials.length === 0 ? (
-                onNavigateTab && (
-                  <button
-                    type="button"
-                    className="stamp active"
-                    onClick={() => onNavigateTab('materials')}
-                  >
-                    ← Go to 01 Upload Files
-                  </button>
-                )
-              ) : (
-                <button
-                  type="button"
-                  className="stamp active"
-                  onClick={handleGenerateCurrent}
-                  disabled={generating}
-                >
-                  {generating ? 'Writing Study Notes...' : 'Generate Study Notes for This Topic →'}
-                </button>
-              )}
+              <button
+                type="button"
+                className="btn-cta"
+                onClick={handleGenerateCurrent}
+                disabled={generating}
+              >
+                {generating ? 'Writing study notes...' : 'Generate study notes →'}
+              </button>
             </div>
           ) : (
             <>
@@ -316,12 +387,27 @@ export function TutorTab({
                     <span className="q-num">§</span>
                     <span className="q-label">{activeNotes.topicTitle}</span>
                   </div>
-                  <span className="mark-tag hl">{activeNotes.unit}</span>
+                  <div className="row">
+                    <span className="mark-tag">{activeNotes.unit}</span>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={handleGenerateCurrent}
+                      disabled={generating}
+                    >
+                      <RefreshCw size={14} aria-hidden="true" />
+                      <span>{generating ? 'Regenerating...' : 'Regenerate'}</span>
+                    </button>
+                    <button type="button" className="link-btn" onClick={handleCopyNotes}>
+                      <Copy size={14} aria-hidden="true" />
+                      <span>{copied ? 'Copied' : 'Copy Markdown'}</span>
+                    </button>
+                  </div>
                 </div>
                 {activeNotes.overview && (
                   <div className="big-idea">
-                    <span className="q-meta" style={{ display: 'block', marginBottom: '0.25rem' }}>
-                      Big Picture
+                    <span className="q-meta" style={{ display: 'block', marginBottom: '4px' }}>
+                      Big picture
                     </span>
                     <MathMarkdown content={activeNotes.overview} />
                   </div>
@@ -464,29 +550,26 @@ export function TutorTab({
 
                     {/* Inline follow-up Q&As anchored to this subtopic */}
                     <div className="followup-box">
-                      <span className="q-meta" style={{ display: 'block', marginBottom: '0.5rem' }}>
-                        Follow-up Q&amp;A on {sub.title}
-                      </span>
+                      <div className="between" style={{ marginBottom: '8px' }}>
+                        <span className="q-meta">
+                          Follow-up Q&amp;A on {sub.title}
+                        </span>
+                        {sub.followUps.length > 1 && (() => {
+                          const allMin = sub.followUps.every((fu) => minimizedFollowUps[fu.id]);
+                          return (
+                            <button
+                              type="button"
+                              className="link-btn"
+                              style={{ fontSize: '0.8125rem' }}
+                              onClick={() => setFollowUpsGroupMinimized(sub.followUps, !allMin)}
+                            >
+                              {allMin ? 'Expand all answers' : 'Minimize all answers'}
+                            </button>
+                          );
+                        })()}
+                      </div>
 
-                      {sub.followUps.length > 0 && (
-                        <div className="followup-list">
-                          {sub.followUps.map((fu) => (
-                            <div key={fu.id} className="followup-item">
-                              {fu.quotedSnippet && (
-                                <div className="q-meta" style={{ marginBottom: '0.25rem' }}>
-                                  Re: {fu.quotedSnippet}
-                                </div>
-                              )}
-                              <div className="followup-q">
-                                <strong>Q:</strong> <MathMarkdown inline content={fu.question} />
-                              </div>
-                              <div className="followup-a">
-                                <MathMarkdown content={fu.answer} />
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
+                      {sub.followUps.length > 0 && renderFollowUpItems(sub.followUps)}
 
                       {quote && (
                         <div className="between" style={{ marginBottom: '0.45rem' }}>
@@ -557,22 +640,30 @@ export function TutorTab({
                 <div className="q-head">
                   <div className="q-title">
                     <span className="q-num">?</span>
-                    <span className="q-label">General Follow-up on {activeNotes.topicTitle}</span>
+                    <span className="q-label">General follow-up on {activeNotes.topicTitle}</span>
                   </div>
+                  {activeNotes.generalFollowUps.length > 1 && (() => {
+                    const allMin = activeNotes.generalFollowUps.every(
+                      (fu) => minimizedFollowUps[fu.id]
+                    );
+                    return (
+                      <button
+                        type="button"
+                        className="link-btn"
+                        style={{ fontSize: '0.8125rem' }}
+                        onClick={() =>
+                          setFollowUpsGroupMinimized(activeNotes.generalFollowUps, !allMin)
+                        }
+                      >
+                        {allMin ? 'Expand all answers' : 'Minimize all answers'}
+                      </button>
+                    );
+                  })()}
                 </div>
 
                 {activeNotes.generalFollowUps.length > 0 && (
-                  <div className="followup-list" style={{ marginBottom: '0.75rem' }}>
-                    {activeNotes.generalFollowUps.map((fu) => (
-                      <div key={fu.id} className="followup-item">
-                        <div className="followup-q">
-                          <strong>Q:</strong> {fu.question}
-                        </div>
-                        <div className="followup-a">
-                          <MathMarkdown content={fu.answer} />
-                        </div>
-                      </div>
-                    ))}
+                  <div style={{ marginBottom: '12px' }}>
+                    {renderFollowUpItems(activeNotes.generalFollowUps)}
                   </div>
                 )}
 
@@ -607,69 +698,25 @@ export function TutorTab({
         </section>
       </div>
 
-      <aside className="note">
-        <p className="note-title">Study Notes</p>
-        <ul className="note-list">
-          <li className="note-row">
-            <span className="note-key">Topic</span>
-            <span className="note-val">{activeTopicTitle}</span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Subtopics</span>
-            <span className="note-val">{subtopicsCount}</span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Formulas</span>
-            <span className="note-val">{formulasCount}</span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Figures</span>
-            <span className="note-val">{figuresCount}</span>
-          </li>
-        </ul>
+      {activeNotes && (
+        <aside className="note" aria-label="Next step">
+          <p className="note-title">Study notes</p>
+          <p style={{ margin: '0 0 16px', fontSize: '0.95rem', lineHeight: 1.5 }}>
+            {subtopicsCount} subtopics covered, with {formulasCount}{' '}
+            {formulasCount === 1 ? 'formula' : 'formulas'} and {figuresCount}{' '}
+            {figuresCount === 1 ? 'diagram' : 'diagrams'}.
+          </p>
 
-        <button
-          type="button"
-          className="go"
-          onClick={handleGenerateCurrent}
-          disabled={generating}
-        >
-          {batchProgress
-            ? `Generating ${batchProgress.done}/${batchProgress.total}...`
-            : generating
-              ? 'Writing Notes...'
-              : activeNotes
-                ? 'Regenerate Topic Notes'
-                : 'Generate Study Notes'}
-        </button>
-
-        {pendingTopics.length > 0 && (
           <button
             type="button"
-            className="note-secondary"
-            onClick={handleGenerateAllPending}
+            className="go"
             disabled={generating}
+            onClick={() => (onNavigateTab ? onNavigateTab('flashcards') : handleGenerateCurrent())}
           >
-            Generate All Pending ({pendingTopics.length})
+            {onNavigateTab ? 'Next: Practice flashcards →' : 'Regenerate topic notes'}
           </button>
-        )}
-
-        {activeNotes && (
-          <button type="button" className="note-secondary" onClick={handleCopyNotes}>
-            {copied ? 'Copied Notes!' : 'Copy Notes as Markdown'}
-          </button>
-        )}
-
-        {activeNotes && onNavigateTab && (
-          <button
-            type="button"
-            className="note-secondary"
-            onClick={() => onNavigateTab('flashcards')}
-          >
-            Next: Practice Flashcards →
-          </button>
-        )}
-      </aside>
+        </aside>
+      )}
     </div>
   );
 }

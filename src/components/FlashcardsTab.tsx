@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { SubjectWorkspace } from '../../shared/types';
 import { api } from '../api';
 import { MathMarkdown } from './MathMarkdown';
+import { OnboardingEmpty, StatusBadge } from './OnboardingEmpty';
 
 interface Props {
   subject: SubjectWorkspace;
@@ -111,18 +112,22 @@ export function FlashcardsTab({ subject, onSubjectUpdate, onError }: Props) {
     }
   }
 
+  if (subject.materials.length === 0) {
+    return <OnboardingEmpty />;
+  }
+
   return (
-    <div className="workspace">
+    <div className={subject.flashcards.length > 0 ? 'workspace' : undefined}>
       <section className="sheet">
         <div className="q">
           <div className="q-head">
             <div className="q-title">
               <span className="q-num">1.</span>
-              <span className="q-label">Deck Size &amp; Focus</span>
+              <span className="q-label">Deck size and focus</span>
             </div>
           </div>
 
-          <p className="sentence-blank" style={{ margin: '0 0 1rem' }}>
+          <p className="sentence-blank" style={{ margin: '0 0 16px' }}>
             Prepare
             <input
               type="number"
@@ -136,7 +141,7 @@ export function FlashcardsTab({ subject, onSubjectUpdate, onError }: Props) {
             active-recall flashcards.
           </p>
 
-          <div className="stamps" role="group" aria-label="Focus style" style={{ marginBottom: '1rem' }}>
+          <div className="stamps" role="group" aria-label="Focus style" style={{ marginBottom: '16px' }}>
             {FOCUS_OPTIONS.map((opt) => (
               <button
                 key={opt.id}
@@ -168,7 +173,7 @@ export function FlashcardsTab({ subject, onSubjectUpdate, onError }: Props) {
             <div className="q-head">
               <div className="q-title">
                 <span className="q-num">2.</span>
-                <span className="q-label">Target Topics</span>
+                <span className="q-label">Target topics</span>
               </div>
               <span className="q-meta">
                 {selectedTopics.length === 0 ? 'All covered topics' : `${selectedTopics.length} selected`}
@@ -199,53 +204,62 @@ export function FlashcardsTab({ subject, onSubjectUpdate, onError }: Props) {
           </div>
         )}
 
-        <div className="q">
-          <div className="q-head">
-            <div className="q-title">
-              <span className="q-num">{availableTopics.length > 0 ? '3.' : '2.'}</span>
-              <span className="q-label">
-                Study Deck ({deck.length} cards · {masteredCount}/{subject.flashcards.length} mastered)
-              </span>
+        {subject.flashcards.length === 0 ? (
+          <div className="q">
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <button type="button" className="btn-cta" onClick={handleGenerate} disabled={loading}>
+                {loading ? 'Generating...' : 'Generate flashcards →'}
+              </button>
             </div>
-
-            <select
-              aria-label="Filter deck by topic"
-              className="exam-select"
-              style={{ width: 'auto', minWidth: 210 }}
-              value={filterTopic}
-              onChange={(e) => {
-                setFilterTopic(e.target.value);
-                setIndex(0);
-                setFlipped(false);
-              }}
-            >
-              <option value="ALL">All Topics</option>
-              {Array.from(new Set(subject.flashcards.map((c) => c.topic))).map((t) => (
-                <option key={t} value={t}>
-                  {t}
-                </option>
-              ))}
-            </select>
           </div>
-
-          {!currentCard ? (
-            <p className="empty-line">
-              No flashcards in this deck yet. Generate a deck from the sticky note.
-            </p>
-          ) : (
-            <div>
-              <div className="between" style={{ marginBottom: '0.6rem' }}>
-                <div className="row">
-                  <span className="mark-tag hl">{currentCard.topic}</span>
-                  <span className="mark-tag">{currentCard.difficulty}</span>
-                  <span className={`mark-tag ${currentCard.confidence === 'mastered' ? 'hl' : ''}`}>
-                    {currentCard.confidence}
-                  </span>
-                </div>
-                <span className="q-meta">
-                  Card {safeIndex + 1} of {deck.length}
+        ) : (
+          <div className="q">
+            <div className="q-head">
+              <div className="q-title">
+                <span className="q-num">{availableTopics.length > 0 ? '3.' : '2.'}</span>
+                <span className="q-label">
+                  Study deck · {masteredCount} of {subject.flashcards.length} mastered
                 </span>
               </div>
+
+              <select
+                aria-label="Filter deck by topic"
+                className="exam-select"
+                style={{ width: 'auto', minWidth: 210 }}
+                value={filterTopic}
+                onChange={(e) => {
+                  setFilterTopic(e.target.value);
+                  setIndex(0);
+                  setFlipped(false);
+                }}
+              >
+                <option value="ALL">All topics</option>
+                {Array.from(new Set(subject.flashcards.map((c) => c.topic))).map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {!currentCard ? (
+              <p className="empty-line">No flashcards match this filter.</p>
+            ) : (
+              <div>
+                <div className="between" style={{ marginBottom: '12px' }}>
+                  <div className="row">
+                    <span className="mark-tag">{currentCard.topic}</span>
+                    <span className="mark-tag">{currentCard.difficulty}</span>
+                    {currentCard.confidence === 'mastered' ? (
+                      <StatusBadge status="covered" label="Mastered" />
+                    ) : (
+                      <span className="mark-tag">Still learning</span>
+                    )}
+                  </div>
+                  <span className="q-meta">
+                    Card {safeIndex + 1} of {deck.length}
+                  </span>
+                </div>
 
               <div className="fc-perspective">
                 <div
@@ -334,7 +348,7 @@ export function FlashcardsTab({ subject, onSubjectUpdate, onError }: Props) {
                     className={`stamp ${currentCard.confidence === 'learning' ? 'active' : ''}`}
                     onClick={() => markConfidence('learning')}
                   >
-                    Still Learning
+                    Still learning
                   </button>
                   <button
                     type="button"
@@ -348,38 +362,20 @@ export function FlashcardsTab({ subject, onSubjectUpdate, onError }: Props) {
             </div>
           )}
         </div>
+        )}
       </section>
 
-      <aside className="note">
-        <p className="note-title">Deck Spec</p>
-        <ul className="note-list">
-          <li className="note-row">
-            <span className="note-key">Cards</span>
-            <span className="note-val">{count}</span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Focus</span>
-            <span className="note-val">
-              {FOCUS_OPTIONS.find((o) => o.id === focusMode)?.label}
-            </span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Topics</span>
-            <span className="note-val">
-              {selectedTopics.length === 0 ? 'All' : selectedTopics.length}
-            </span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Mastered</span>
-            <span className="note-val">
-              {masteredCount}/{subject.flashcards.length}
-            </span>
-          </li>
-        </ul>
-        <button type="button" className="go" onClick={handleGenerate} disabled={loading}>
-          {loading ? 'Generating...' : 'Generate Flashcards'}
-        </button>
-      </aside>
+      {subject.flashcards.length > 0 && (
+        <aside className="note" aria-label="Deck actions">
+          <p className="note-title">Deck status</p>
+          <p style={{ margin: '0 0 16px', fontSize: '0.95rem', lineHeight: 1.5 }}>
+            {masteredCount} of {subject.flashcards.length} cards mastered. Ready to add {count} more.
+          </p>
+          <button type="button" className="go" onClick={handleGenerate} disabled={loading}>
+            {loading ? 'Generating...' : 'Generate more cards'}
+          </button>
+        </aside>
+      )}
     </div>
   );
 }

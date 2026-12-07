@@ -1,10 +1,11 @@
-import { Moon, Sun } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { Check, Lock, Moon, Settings, Sun } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { PublicAppSettings, SubjectWorkspace, SyllabusTopic } from '../shared/types';
 import { api, forgetSubject, getCachedSubjects, rememberSubjects } from './api';
 import { FlashcardsTab } from './components/FlashcardsTab';
 import { FormulasTab } from './components/FormulasTab';
 import { MaterialsTab } from './components/MaterialsTab';
+import { OnboardingEmpty } from './components/OnboardingEmpty';
 import { PastPapersTab } from './components/PastPapersTab';
 import { SettingsModal } from './components/SettingsModal';
 import { SyllabusTab } from './components/SyllabusTab';
@@ -23,10 +24,12 @@ export default function App() {
   const [tutorTopic, setTutorTopic] = useState<SyllabusTopic | null>(null);
 
   const [showNewSubject, setShowNewSubject] = useState(false);
+  const [confirmDeleteSubject, setConfirmDeleteSubject] = useState<SubjectWorkspace | null>(null);
   const [newName, setNewName] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [error, setError] = useState('');
   const [hideGuide, setHideGuide] = useState(false);
+  const activeStepRef = useRef<HTMLButtonElement | null>(null);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window === 'undefined') return 'light';
     const saved = window.localStorage.getItem('studycopilot:theme');
@@ -71,6 +74,12 @@ export default function App() {
       })
       .catch((err) => setError((err as Error).message));
   }, []);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.innerWidth <= 820 && activeStepRef.current) {
+      activeStepRef.current.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+    }
+  }, [activeTab, activeSubjectId]);
 
   const activeSubject = subjects.find((s) => s.id === activeSubjectId) || null;
 
@@ -123,66 +132,71 @@ export default function App() {
   const testsCount = activeSubject?.tests.length ?? 0;
   const hasPastAnalysis = Boolean(activeSubject?.pastPaperAnalysis);
 
-  const tabs: Array<{ id: TabId; label: string; done?: boolean }> = [
-    { id: 'materials', label: '01 Upload Files', done: materialsCount > 0 },
-    { id: 'syllabus', label: '02 Map Syllabus', done: topicsCount > 0 },
-    { id: 'tutor', label: '03 Study Notes', done: notesCount > 0 },
-    { id: 'formulas', label: '04 Formulas', done: formulasCount > 0 },
-    { id: 'flashcards', label: '05 Flashcards', done: flashcardsCount > 0 },
-    { id: 'tests', label: '06 Practice Tests', done: testsCount > 0 },
-    { id: 'past_papers', label: '07 Paper Predictor', done: hasPastAnalysis },
+  const tabs: Array<{ id: TabId; num: string; label: string; sub: string; done?: boolean }> = [
+    { id: 'materials', num: '01', label: 'Upload files', sub: 'PDFs, photos, and syllabus', done: materialsCount > 0 },
+    { id: 'syllabus', num: '02', label: 'Map syllabus', sub: 'Check chapter coverage', done: topicsCount > 0 },
+    { id: 'tutor', num: '03', label: 'Study notes', sub: 'Plain-language topic notes', done: notesCount > 0 },
+    { id: 'formulas', num: '04', label: 'Formulas', sub: 'Key equations list', done: formulasCount > 0 },
+    { id: 'flashcards', num: '05', label: 'Flashcards', sub: 'Quick flip practice', done: flashcardsCount > 0 },
+    { id: 'tests', num: '06', label: 'Practice tests', sub: 'Timed mock quizzes', done: testsCount > 0 },
+    { id: 'past_papers', num: '07', label: 'Paper predictor', sub: 'Likely exam questions', done: hasPastAnalysis },
   ];
+
+  const doneCount = tabs.filter((t) => t.done).length;
+  const allStepsDone = doneCount === tabs.length;
+
+  const recommendedTab: TabId =
+    materialsCount === 0
+      ? 'materials'
+      : topicsCount === 0
+        ? 'syllabus'
+        : notesCount === 0
+          ? 'tutor'
+          : formulasCount === 0
+            ? 'formulas'
+            : flashcardsCount === 0
+              ? 'flashcards'
+              : testsCount === 0
+                ? 'tests'
+                : 'past_papers';
+
+  const activeTabInfo = tabs.find((t) => t.id === activeTab) || tabs[0];
 
   const nextGuide = (() => {
     if (!activeSubject) return null;
+    if (allStepsDone) {
+      return {
+        tag: 'All set',
+        text: 'All 7 study steps completed. Revisit any section anytime to revise.',
+        action: null,
+      };
+    }
     if (materialsCount === 0) {
       return {
-        step: 'STEP 1 OF 4',
-        text: 'Upload your syllabus, notes, or past papers below: pick a file type, drop files (or paste text), then click Extract on the right.',
-        actions: activeTab !== 'materials' ? [{ label: 'Go to 01 Upload Files →', tab: 'materials' as TabId }] : [],
+        tag: 'Tip',
+        text: 'Start by uploading your syllabus PDF, photos, or class notes.',
+        action: null,
       };
     }
     if (topicsCount === 0) {
       return {
-        step: 'STEP 2 OF 4',
-        text: 'Files extracted! Next, map your syllabus topics so StudyCopilot checks what your notes cover and structures every chapter.',
-        actions:
-          activeTab !== 'syllabus'
-            ? [{ label: 'Next: 02 Map Syllabus →', tab: 'syllabus' as TabId }]
-            : [],
+        tag: 'Tip',
+        text: 'Files ready. Map your syllabus next to check topic coverage.',
+        action: activeTab !== 'syllabus' ? { label: 'Go to Map syllabus →', tab: 'syllabus' as TabId } : null,
       };
     }
     if (notesCount === 0) {
       return {
-        step: 'STEP 3 OF 4',
-        text: 'Syllabus mapped! Now open Study Notes, pick any topic, and generate detailed exam-ready explanations with formulas & diagrams.',
-        actions:
-          activeTab !== 'tutor'
-            ? [{ label: 'Next: 03 Study Notes →', tab: 'tutor' as TabId }]
-            : [],
+        tag: 'Tip',
+        text: 'Open any syllabus topic to generate plain-language study notes.',
+        action: activeTab !== 'tutor' ? { label: 'Go to Study notes →', tab: 'tutor' as TabId } : null,
       };
     }
-    if (formulasCount === 0 || flashcardsCount === 0 || testsCount === 0) {
-      return {
-        step: 'STEP 4 OF 4',
-        text: 'Study notes ready! Build your Formula Sheet, drill with Flashcards, take a Practice Test, or analyze Past Papers.',
-        actions: [
-          ...(formulasCount === 0 && activeTab !== 'formulas'
-            ? [{ label: '04 Formulas →', tab: 'formulas' as TabId }]
-            : []),
-          ...(flashcardsCount === 0 && activeTab !== 'flashcards'
-            ? [{ label: '05 Flashcards →', tab: 'flashcards' as TabId }]
-            : []),
-          ...(testsCount === 0 && activeTab !== 'tests'
-            ? [{ label: '06 Practice Tests →', tab: 'tests' as TabId }]
-            : []),
-        ],
-      };
-    }
+    const nextLabel = tabs.find((t) => t.id === recommendedTab)?.label;
     return {
-      step: 'READY',
-      text: 'All study tools are set up — switch any tab above to revise notes, formulas, flashcards, tests, or past-paper predictions.',
-      actions: [],
+      tag: 'Tip',
+      text: `Next up: try ${nextLabel} to keep building your exam kit.`,
+      action: activeTab !== recommendedTab ? { label: `Open ${nextLabel} →`, tab: recommendedTab } : null,
     };
   })();
 
@@ -212,7 +226,7 @@ export default function App() {
                 <button
                   type="button"
                   className="subj-del"
-                  onClick={() => handleDeleteSubject(sub.id)}
+                  onClick={() => setConfirmDeleteSubject(sub)}
                   aria-label={`Delete ${sub.name}`}
                   title={`Delete ${sub.name}`}
                 >
@@ -232,21 +246,23 @@ export default function App() {
           <div className="row">
             <button
               type="button"
-              className="status-mono"
+              className="icon-btn"
               onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
               aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
               title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
             >
-              {theme === 'dark' ? <Sun size={14} aria-hidden="true" /> : <Moon size={14} aria-hidden="true" />}
-              {theme === 'dark' ? 'Light' : 'Dark'}
+              {theme === 'dark' ? <Sun size={16} aria-hidden="true" /> : <Moon size={16} aria-hidden="true" />}
             </button>
             <button
               type="button"
               className="status-mono"
               onClick={() => setShowSettings(true)}
+              aria-label={isConnected ? 'Settings' : 'Settings — AI connection missing'}
+              title={isConnected ? 'AI settings and models' : 'AI key missing — open Settings'}
             >
-              <span className={`status-dot ${isConnected ? '' : 'warn'}`} aria-hidden="true" />
-              {isConnected ? 'Gemini connected' : 'Key missing'}
+              <Settings size={15} aria-hidden="true" />
+              <span>Settings</span>
+              {!isConnected && <span className="status-dot warn" aria-hidden="true" />}
             </button>
           </div>
         </div>
@@ -263,184 +279,173 @@ export default function App() {
         )}
 
         {!activeSubject ? (
-          <div className="workspace">
-            <section className="sheet">
-              <div className="q">
-                <div className="q-head">
-                  <div className="q-title">
-                    <span className="q-num">0.</span>
-                    <span className="q-label">How StudyCopilot Works (Start Here)</span>
+          <OnboardingEmpty
+            heading="Create your first subject to begin"
+            description="Add a subject folder to upload your syllabus or notes and build your study kit."
+            actionLabel="Create first subject"
+            onAction={() => setShowNewSubject(true)}
+            bubble="Ready when you are!"
+          />
+        ) : (
+          <div className="app-layout">
+            <aside className="side-rail" aria-label="Study sections">
+              <div className="rail-card">
+                <div className="rail-head">
+                  <div className="rail-head-row">
+                    <span className="rail-head-label">Study sections</span>
+                    <span className="rail-progress-text">{doneCount} of 7 steps done</span>
+                  </div>
+                  <div className="meter-bar thin" aria-hidden="true">
+                    <div
+                      className="meter-fill"
+                      style={{ width: `${Math.round((doneCount / tabs.length) * 100)}%` }}
+                    />
                   </div>
                 </div>
-                <h1 className="page-title" style={{ marginBottom: '0.75rem' }}>
-                  Create your first subject to begin.
-                </h1>
-                <p className="empty-line" style={{ marginBottom: '1rem' }}>
-                  Follow these 4 simple steps to turn your PDFs and notes into an exam-ready toolkit:
-                </p>
-                <ol className="guide-steps">
-                  <li className="guide-step-row">
-                    <span className="mark-tag hl">STEP 1</span>
-                    <span>
-                      <strong>Create a Subject</strong> using the yellow button on the right (e.g. Macroeconomics, Business Analytics).
-                    </span>
-                  </li>
-                  <li className="guide-step-row">
-                    <span className="mark-tag">STEP 2</span>
-                    <span>
-                      <strong>01 Upload Files:</strong> Add your Syllabus, Notes, or Past Papers (PDF, photo, or pasted text).
-                    </span>
-                  </li>
-                  <li className="guide-step-row">
-                    <span className="mark-tag">STEP 3</span>
-                    <span>
-                      <strong>02 Map Syllabus &amp; 03 Study Notes:</strong> Auto-map chapters and generate topic-by-topic study notes.
-                    </span>
-                  </li>
-                  <li className="guide-step-row">
-                    <span className="mark-tag">STEP 4</span>
-                    <span>
-                      <strong>Revise &amp; Test:</strong> Open <strong>04 Formulas</strong>, <strong>05 Flashcards</strong>, <strong>06 Practice Tests</strong>, and <strong>07 Paper Predictor</strong>.
-                    </span>
-                  </li>
-                </ol>
+                <nav className="rail-list" aria-label="Study journey steps">
+                  {tabs.map((tab) => {
+                    const isActive = activeTab === tab.id;
+                    const isLocked = materialsCount === 0 && tab.id !== 'materials';
+                    const isNext = !isLocked && !tab.done && tab.id === recommendedTab && !isActive;
+                    return (
+                      <button
+                        key={tab.id}
+                        ref={isActive ? activeStepRef : null}
+                        type="button"
+                        aria-current={isActive ? 'page' : undefined}
+                        aria-disabled={isLocked ? 'true' : undefined}
+                        title={isLocked ? 'Upload files first' : undefined}
+                        className={`rail-item ${isActive ? 'active' : ''} ${isNext ? 'next' : ''} ${tab.done ? 'done' : ''} ${isLocked ? 'locked' : ''}`}
+                        onClick={() => {
+                          if (!isLocked) setActiveTab(tab.id);
+                        }}
+                      >
+                        <span className="rail-item-left">
+                          <span className="rail-num">{tab.num}</span>
+                          <span>
+                            <span className="rail-title">{tab.label}</span>
+                            <span className="rail-sub">{tab.sub}</span>
+                          </span>
+                        </span>
+                        {isLocked ? (
+                          <span className="rail-badge" title="Upload files first" aria-label="Upload files first">
+                            <Lock size={13} aria-hidden="true" />
+                          </span>
+                        ) : tab.done ? (
+                          <span className="rail-badge" title="Completed" aria-label="Completed">
+                            <Check size={14} strokeWidth={2.5} aria-hidden="true" />
+                          </span>
+                        ) : isNext ? (
+                          <span className="rail-next-tag">Next</span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </nav>
               </div>
-            </section>
-            <aside className="note">
-              <p className="note-title">Proctor Note</p>
-              <ul className="note-list">
-                <li className="note-row">
-                  <span className="note-key">Subjects</span>
-                  <span className="note-val">0</span>
-                </li>
-                <li className="note-row">
-                  <span className="note-key">Status</span>
-                  <span className="note-val">{isConnected ? 'Ready' : 'Needs Key'}</span>
-                </li>
-              </ul>
-              <button
-                type="button"
-                className="go"
-                onClick={() => setShowNewSubject(true)}
-              >
-                + Create First Subject
-              </button>
-            </aside>
-          </div>
-        ) : (
-          <>
-            <div className="page-head">
-              <h1 className="page-title">{activeSubject.name}</h1>
-              <p className="page-meta">
-                {activeSubject.materials.length} files / {activeSubject.syllabusTopics.length} topics
-                {activeSubject.description ? ` — ${activeSubject.description}` : ''}
-              </p>
-            </div>
 
-            {nextGuide && !hideGuide && (
-              <div className="guide-strip" role="status">
-                <div className="row" style={{ flex: '1 1 320px' }}>
-                  <span className="mark-tag hl">{nextGuide.step}</span>
-                  <span style={{ fontSize: '0.94rem' }}>{nextGuide.text}</span>
-                </div>
-                <div className="row">
-                  {nextGuide.actions.map((act) => (
+              {nextGuide && !hideGuide && (
+                <div className="rail-guide" role="status">
+                  <div className="between">
+                    <span className="mark-tag">{nextGuide.tag}</span>
                     <button
-                      key={act.tab}
                       type="button"
-                      className="stamp active"
-                      onClick={() => setActiveTab(act.tab)}
+                      className="link-btn"
+                      style={{ fontSize: '0.8rem' }}
+                      onClick={() => setHideGuide(true)}
                     >
-                      {act.label}
+                      Hide
                     </button>
-                  ))}
-                  <button
-                    type="button"
-                    className="stamp"
-                    onClick={() => setHideGuide(true)}
-                    title="Hide step guide"
-                  >
-                    Hide
-                  </button>
+                  </div>
+                  <p style={{ margin: 0, fontSize: '0.875rem', lineHeight: 1.5 }}>{nextGuide.text}</p>
+                  {nextGuide.action && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ width: '100%', justifyContent: 'center' }}
+                      onClick={() => setActiveTab(nextGuide.action!.tab)}
+                    >
+                      {nextGuide.action.label}
+                    </button>
+                  )}
                 </div>
+              )}
+            </aside>
+
+            <div className="main-stage">
+              <div className="page-head">
+                <span className="q-meta" style={{ display: 'block', marginBottom: '0.35rem' }}>
+                  Section {activeTabInfo.num} — {activeTabInfo.label} · {activeSubject.materials.length} files · {activeSubject.syllabusTopics.length} topics
+                </span>
+                <h1 className="page-title">{activeSubject.name}</h1>
+                {activeSubject.description && (
+                  <p className="page-meta">{activeSubject.description}</p>
+                )}
               </div>
-            )}
 
-            <div className="tab-row" role="tablist" aria-label="Study tools">
-              {tabs.map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === tab.id}
-                  className={`tab-item ${activeTab === tab.id ? 'active' : ''}`}
-                  onClick={() => setActiveTab(tab.id)}
-                >
-                  {tab.label}{tab.done ? ' ✓' : ''}
-                </button>
-              ))}
+              <div key={activeTab} className="tab-stage">
+                {activeTab === 'materials' && (
+                  <MaterialsTab
+                    subject={activeSubject}
+                    onSubjectUpdate={updateSubjectInList}
+                    onNextStep={() => setActiveTab('syllabus')}
+                    onError={setError}
+                  />
+                )}
+                {activeTab === 'syllabus' && (
+                  <SyllabusTab
+                    subject={activeSubject}
+                    onSubjectUpdate={updateSubjectInList}
+                    onLearnTopic={(topic) => {
+                      setTutorTopic(topic);
+                      setActiveTab('tutor');
+                    }}
+                    onGoToMaterials={() => setActiveTab('materials')}
+                    onGoToNotes={() => setActiveTab('tutor')}
+                    onError={setError}
+                  />
+                )}
+                {activeTab === 'tutor' && (
+                  <TutorTab
+                    subject={activeSubject}
+                    selectedTopic={tutorTopic}
+                    onSelectTopic={setTutorTopic}
+                    onSubjectUpdate={updateSubjectInList}
+                    onNavigateTab={(tab) => setActiveTab(tab)}
+                    onError={setError}
+                  />
+                )}
+                {activeTab === 'formulas' && (
+                  <FormulasTab
+                    subject={activeSubject}
+                    onSubjectUpdate={updateSubjectInList}
+                    onError={setError}
+                  />
+                )}
+                {activeTab === 'flashcards' && (
+                  <FlashcardsTab
+                    subject={activeSubject}
+                    onSubjectUpdate={updateSubjectInList}
+                    onError={setError}
+                  />
+                )}
+                {activeTab === 'tests' && (
+                  <TestsTab
+                    subject={activeSubject}
+                    onSubjectUpdate={updateSubjectInList}
+                    onError={setError}
+                  />
+                )}
+                {activeTab === 'past_papers' && (
+                  <PastPapersTab
+                    subject={activeSubject}
+                    onSubjectUpdate={updateSubjectInList}
+                    onError={setError}
+                  />
+                )}
+              </div>
             </div>
-
-            {activeTab === 'materials' && (
-              <MaterialsTab
-                subject={activeSubject}
-                onSubjectUpdate={updateSubjectInList}
-                onNextStep={() => setActiveTab('syllabus')}
-                onError={setError}
-              />
-            )}
-            {activeTab === 'syllabus' && (
-              <SyllabusTab
-                subject={activeSubject}
-                onSubjectUpdate={updateSubjectInList}
-                onLearnTopic={(topic) => {
-                  setTutorTopic(topic);
-                  setActiveTab('tutor');
-                }}
-                onGoToMaterials={() => setActiveTab('materials')}
-                onGoToNotes={() => setActiveTab('tutor')}
-                onError={setError}
-              />
-            )}
-            {activeTab === 'tutor' && (
-              <TutorTab
-                subject={activeSubject}
-                selectedTopic={tutorTopic}
-                onSelectTopic={setTutorTopic}
-                onSubjectUpdate={updateSubjectInList}
-                onNavigateTab={(tab) => setActiveTab(tab)}
-                onError={setError}
-              />
-            )}
-            {activeTab === 'formulas' && (
-              <FormulasTab
-                subject={activeSubject}
-                onSubjectUpdate={updateSubjectInList}
-                onError={setError}
-              />
-            )}
-            {activeTab === 'flashcards' && (
-              <FlashcardsTab
-                subject={activeSubject}
-                onSubjectUpdate={updateSubjectInList}
-                onError={setError}
-              />
-            )}
-            {activeTab === 'tests' && (
-              <TestsTab
-                subject={activeSubject}
-                onSubjectUpdate={updateSubjectInList}
-                onError={setError}
-              />
-            )}
-            {activeTab === 'past_papers' && (
-              <PastPapersTab
-                subject={activeSubject}
-                onSubjectUpdate={updateSubjectInList}
-                onError={setError}
-              />
-            )}
-          </>
+          </div>
         )}
       </main>
 
@@ -495,6 +500,51 @@ export default function App() {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {confirmDeleteSubject && (
+        <div className="modal-backdrop">
+          <div
+            className="sheet modal-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="confirm-del-title"
+          >
+            <div className="q">
+              <div className="q-head">
+                <div className="q-title">
+                  <span className="q-num">!</span>
+                  <span className="q-label" id="confirm-del-title">
+                    Delete subject
+                  </span>
+                </div>
+              </div>
+              <p style={{ margin: 0 }}>
+                Delete {confirmDeleteSubject.name} and all its files? This can&apos;t be undone.
+              </p>
+            </div>
+            <div className="row" style={{ justifyContent: 'flex-end', marginTop: '16px' }}>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setConfirmDeleteSubject(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="stamp stamp-danger"
+                onClick={() => {
+                  const id = confirmDeleteSubject.id;
+                  setConfirmDeleteSubject(null);
+                  handleDeleteSubject(id);
+                }}
+              >
+                Delete
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

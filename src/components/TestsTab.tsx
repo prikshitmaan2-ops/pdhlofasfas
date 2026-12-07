@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { CustomTest, SubjectWorkspace, TestQuestionType } from '../../shared/types';
 import { api } from '../api';
 import { MathMarkdown } from './MathMarkdown';
+import { OnboardingEmpty, StatusBadge } from './OnboardingEmpty';
 
 interface Props {
   subject: SubjectWorkspace;
@@ -121,15 +122,19 @@ export function TestsTab({ subject, onSubjectUpdate, onError }: Props) {
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
 
+  if (subject.materials.length === 0) {
+    return <OnboardingEmpty />;
+  }
+
   return (
-    <div className="workspace">
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '2rem', minWidth: 0 }}>
+    <div className={subject.tests.length > 0 ? 'workspace' : undefined}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '24px', minWidth: 0 }}>
         <section className="sheet">
           <div className="q">
             <div className="q-head">
               <div className="q-title">
                 <span className="q-num">1.</span>
-                <span className="q-label">Examination Paper Title</span>
+                <span className="q-label">Test paper title</span>
               </div>
             </div>
             <input
@@ -256,6 +261,16 @@ export function TestsTab({ subject, onSubjectUpdate, onError }: Props) {
               </ol>
             </div>
           )}
+
+          {subject.tests.length === 0 && (
+            <div className="q">
+              <div className="row" style={{ justifyContent: 'flex-end' }}>
+                <button type="button" className="btn-cta" onClick={handleGenerate} disabled={generating}>
+                  {generating ? 'Printing paper...' : 'Generate practice test →'}
+                </button>
+              </div>
+            </div>
+          )}
         </section>
 
         {subject.tests.length > 0 && activeTest && (
@@ -284,14 +299,14 @@ export function TestsTab({ subject, onSubjectUpdate, onError }: Props) {
                 </div>
 
                 {secondsLeft !== null ? (
-                  <span className="mark-tag hl">TIME LEFT: {formatTimer(secondsLeft)}</span>
+                  <span className="mark-tag">Time left: {formatTimer(secondsLeft)}</span>
                 ) : (
                   <button
                     type="button"
-                    className="stamp"
+                    className="btn-ghost"
                     onClick={() => setSecondsLeft(activeTest.durationMinutes * 60)}
                   >
-                    Start {activeTest.durationMinutes}m Timer
+                    Start {activeTest.durationMinutes}m timer
                   </button>
                 )}
               </div>
@@ -299,18 +314,18 @@ export function TestsTab({ subject, onSubjectUpdate, onError }: Props) {
               {activeTest.lastAttempt && (
                 <div
                   style={{
-                    marginTop: '1rem',
-                    padding: '0.85rem 1rem',
+                    marginTop: '16px',
+                    padding: '16px',
                     border: '2px solid var(--ink)',
-                    background: 'color-mix(in srgb, var(--hl) 32%, var(--sheet))',
+                    background: 'color-mix(in srgb, var(--ink) 6%, var(--sheet))',
                   }}
                 >
                   <div className="between">
                     <strong>
-                      Graded Score: {activeTest.lastAttempt.totalScore} /{' '}
+                      Graded score: {activeTest.lastAttempt.totalScore} of{' '}
                       {activeTest.lastAttempt.maxTotalScore}
                     </strong>
-                    <span className="mark-tag hl">
+                    <span className="mark-tag">
                       {Math.round(
                         (activeTest.lastAttempt.totalScore /
                           Math.max(1, activeTest.lastAttempt.maxTotalScore)) *
@@ -319,7 +334,7 @@ export function TestsTab({ subject, onSubjectUpdate, onError }: Props) {
                       %
                     </span>
                   </div>
-                  <p style={{ margin: '0.45rem 0 0', fontSize: '0.92rem' }}>
+                  <p style={{ margin: '8px 0 0', fontSize: '0.9375rem', maxWidth: '65ch' }}>
                     {activeTest.lastAttempt.overallFeedback}
                   </p>
                 </div>
@@ -392,16 +407,17 @@ export function TestsTab({ subject, onSubjectUpdate, onError }: Props) {
                         border: `2px solid ${graded.isCorrect ? 'var(--ink)' : 'var(--red)'}`,
                       }}
                     >
-                      <div className="row" style={{ marginBottom: '0.35rem' }}>
-                        <span className={`mark-tag ${graded.isCorrect ? 'hl' : 'red'}`}>
-                          {graded.isCorrect ? 'CORRECT' : 'REVIEW'} · {graded.score}/{graded.maxScore}
-                        </span>
+                      <div className="row" style={{ marginBottom: '8px' }}>
+                        <StatusBadge
+                          status={graded.isCorrect ? 'covered' : 'missing'}
+                          label={`${graded.isCorrect ? 'Correct' : 'Review'} · ${graded.score} of ${graded.maxScore}`}
+                        />
                       </div>
-                      <p style={{ margin: '0.3rem 0' }}>
+                      <p style={{ margin: '6px 0' }}>
                         <MathMarkdown inline content={graded.feedback} />
                       </p>
-                      <div className="muted" style={{ fontSize: '0.9rem' }}>
-                        <strong>Model Answer:</strong> <MathMarkdown content={q.correctAnswer} />
+                      <div className="muted" style={{ fontSize: '0.9375rem', maxWidth: '65ch' }}>
+                        <strong>Model answer:</strong> <MathMarkdown content={q.correctAnswer} />
                       </div>
                     </div>
                   )}
@@ -413,11 +429,11 @@ export function TestsTab({ subject, onSubjectUpdate, onError }: Props) {
               <div className="row" style={{ justifyContent: 'flex-end' }}>
                 <button
                   type="button"
-                  className="stamp active"
+                  className="btn-row-primary"
                   onClick={handleSubmitGrade}
                   disabled={grading}
                 >
-                  {grading ? 'Grading Answers...' : 'Submit & Grade Paper'}
+                  {grading ? 'Grading answers...' : 'Submit and grade paper'}
                 </button>
               </div>
             </div>
@@ -425,38 +441,18 @@ export function TestsTab({ subject, onSubjectUpdate, onError }: Props) {
         )}
       </div>
 
-      <aside className="note">
-        <p className="note-title">Paper Blueprint</p>
-        <ul className="note-list">
-          <li className="note-row">
-            <span className="note-key">Questions</span>
-            <span className="note-val">{questionCount}</span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Time</span>
-            <span className="note-val">{durationMinutes} min</span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Level</span>
-            <span className="note-val">
-              {DIFFICULTIES.find((d) => d.id === difficulty)?.label}
-            </span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Formats</span>
-            <span className="note-val">{questionTypes.length}</span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Topics</span>
-            <span className="note-val">
-              {selectedTopics.length === 0 ? 'All' : selectedTopics.length}
-            </span>
-          </li>
-        </ul>
-        <button type="button" className="go" onClick={handleGenerate} disabled={generating}>
-          {generating ? 'Printing Paper...' : 'Generate Custom Test'}
-        </button>
-      </aside>
+      {subject.tests.length > 0 && (
+        <aside className="note" aria-label="Paper blueprint actions">
+          <p className="note-title">Paper blueprint</p>
+          <p style={{ margin: '0 0 16px', fontSize: '0.95rem', lineHeight: 1.5 }}>
+            {questionCount} questions, {durationMinutes} minutes,{' '}
+            {DIFFICULTIES.find((d) => d.id === difficulty)?.label.toLowerCase()} level.
+          </p>
+          <button type="button" className="go" onClick={handleGenerate} disabled={generating}>
+            {generating ? 'Printing paper...' : 'Generate custom test'}
+          </button>
+        </aside>
+      )}
     </div>
   );
 }

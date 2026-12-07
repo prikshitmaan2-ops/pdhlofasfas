@@ -1,7 +1,9 @@
+import { Copy } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { SubjectWorkspace } from '../../shared/types';
 import { api } from '../api';
 import { MathMarkdown } from './MathMarkdown';
+import { OnboardingEmpty } from './OnboardingEmpty';
 
 interface Props {
   subject: SubjectWorkspace;
@@ -29,6 +31,10 @@ export function FormulasTab({ subject, onSubjectUpdate, onError }: Props) {
     });
   }, [subject.formulas, search, topicFilter]);
 
+  if (subject.materials.length === 0) {
+    return <OnboardingEmpty />;
+  }
+
   async function handleGenerate() {
     setLoading(true);
     try {
@@ -53,6 +59,19 @@ export function FormulasTab({ subject, onSubjectUpdate, onError }: Props) {
     setTimeout(() => setCopied(false), 1800);
   }
 
+  if (subject.formulas.length === 0) {
+    return (
+      <OnboardingEmpty
+        heading="Compile your key formulas"
+        description="Extract every important equation, variable definition, and rule of thumb from your notes."
+        actionLabel={loading ? 'Compiling formulas...' : 'Build formula sheet'}
+        onAction={handleGenerate}
+        showStepsStrip={false}
+        bubble="Let's pull every equation into one place!"
+      />
+    );
+  }
+
   return (
     <div className="workspace">
       <section className="sheet">
@@ -60,14 +79,14 @@ export function FormulasTab({ subject, onSubjectUpdate, onError }: Props) {
           <div className="q-head">
             <div className="q-title">
               <span className="q-num">1.</span>
-              <span className="q-label">Filter Formula Index</span>
+              <span className="q-label">Filter formulas</span>
             </div>
             <span className="q-meta">{filtered.length} shown</span>
           </div>
 
-          <div style={{ marginBottom: '0.9rem' }}>
-            <label className="q-meta" htmlFor="formula-search" style={{ display: 'block', marginBottom: '0.25rem' }}>
-              Search by name, variable, or rule
+          <div style={{ marginBottom: '16px' }}>
+            <label className="q-meta" htmlFor="formula-search" style={{ display: 'block', marginBottom: '4px' }}>
+              Search by name or variable
             </label>
             <input
               id="formula-search"
@@ -103,26 +122,28 @@ export function FormulasTab({ subject, onSubjectUpdate, onError }: Props) {
           <div className="q-head">
             <div className="q-title">
               <span className="q-num">2.</span>
-              <span className="q-label">Master Formula Reference</span>
+              <span className="q-label">Formula reference</span>
             </div>
+            {filtered.length > 0 && (
+              <button type="button" className="link-btn" onClick={handleCopyMarkdown}>
+                <Copy size={14} aria-hidden="true" />
+                <span>{copied ? 'Copied Markdown' : 'Copy as Markdown'}</span>
+              </button>
+            )}
           </div>
 
           {filtered.length === 0 ? (
-            <p className="empty-line">
-              No formulas compiled yet. Upload notes and build the sheet from the side note.
-            </p>
+            <p className="empty-line">No formulas match your filter.</p>
           ) : (
             <ol className="formula-list">
               {filtered.map((f, idx) => (
                 <li key={f.id} className="formula-row">
-                  <div className="between" style={{ marginBottom: '0.35rem' }}>
+                  <div className="between" style={{ marginBottom: '8px' }}>
                     <div className="row">
-                      <span className="q-num" style={{ fontSize: '1.15rem' }}>
-                        {idx + 1}.
-                      </span>
+                      <span className="q-num">{idx + 1}.</span>
                       <strong><MathMarkdown inline content={f.name} /></strong>
                     </div>
-                    <span className="mark-tag hl">{f.topic}</span>
+                    <span className="mark-tag">{f.topic}</span>
                   </div>
 
                   <div className="formula-mono">
@@ -130,12 +151,12 @@ export function FormulasTab({ subject, onSubjectUpdate, onError }: Props) {
                   </div>
 
                   {f.variables && (
-                    <p style={{ margin: '0.35rem 0 0', fontSize: '0.92rem' }}>
+                    <p style={{ margin: '8px 0 0', fontSize: '0.9375rem', maxWidth: '65ch' }}>
                       <strong>Variables:</strong> <MathMarkdown inline content={f.variables} />
                     </p>
                   )}
                   {f.whenToUse && (
-                    <p className="muted" style={{ margin: '0.2rem 0 0', fontSize: '0.9rem' }}>
+                    <p className="muted" style={{ margin: '4px 0 0', fontSize: '0.9375rem', maxWidth: '65ch' }}>
                       <strong>When to use:</strong> <MathMarkdown inline content={f.whenToUse} />
                     </p>
                   )}
@@ -146,34 +167,14 @@ export function FormulasTab({ subject, onSubjectUpdate, onError }: Props) {
         </div>
       </section>
 
-      <aside className="note">
-        <p className="note-title">Formula Sheet</p>
-        <ul className="note-list">
-          <li className="note-row">
-            <span className="note-key">Total</span>
-            <span className="note-val">{subject.formulas.length}</span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Topics</span>
-            <span className="note-val">{topics.length}</span>
-          </li>
-          <li className="note-row">
-            <span className="note-key">Filtered</span>
-            <span className="note-val">{filtered.length}</span>
-          </li>
-        </ul>
+      <aside className="note" aria-label="Formula sheet actions">
+        <p className="note-title">Formula sheet</p>
+        <p style={{ margin: '0 0 16px', fontSize: '0.95rem', lineHeight: 1.5 }}>
+          {subject.formulas.length} {subject.formulas.length === 1 ? 'formula' : 'formulas'} across {topics.length} {topics.length === 1 ? 'topic' : 'topics'}.
+        </p>
         <button type="button" className="go" onClick={handleGenerate} disabled={loading}>
-          {loading
-            ? 'Compiling...'
-            : subject.formulas.length
-              ? 'Rebuild Formula Sheet'
-              : 'Build Formula Sheet'}
+          {loading ? 'Rebuilding...' : 'Rebuild formula sheet'}
         </button>
-        {filtered.length > 0 && (
-          <button type="button" className="note-secondary" onClick={handleCopyMarkdown}>
-            {copied ? 'Copied Markdown!' : 'Copy Sheet as Markdown'}
-          </button>
-        )}
       </aside>
     </div>
   );

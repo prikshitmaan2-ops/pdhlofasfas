@@ -120,13 +120,38 @@ export function SettingsModal({ settings, onClose, onUpdated }: Props) {
           <div className="q-head">
             <div className="q-title">
               <span className="q-num">§</span>
-              <span className="q-label">API Keys &amp; Model Configuration</span>
+              <span className="q-label" id="settings-title">API keys &amp; model configuration</span>
             </div>
-            <button type="button" className="stamp" onClick={onClose}>
+            <button type="button" className="btn-ghost" onClick={onClose}>
               Close
             </button>
           </div>
-          <p className="muted" style={{ margin: 0, fontSize: '0.88rem' }}>
+          <div
+            className="row"
+            style={{
+              justifyContent: 'space-between',
+              padding: '8px 12px',
+              border: '1.5px solid var(--ink)',
+              marginBottom: '12px',
+              background: 'color-mix(in srgb, var(--bg) 50%, var(--sheet))',
+            }}
+          >
+            <span className="row" style={{ fontSize: '0.875rem' }}>
+              <span
+                className={`status-dot ${settings.hasGeminiKey && settings.hasGenerationKey ? '' : 'warn'}`}
+                aria-hidden="true"
+              />
+              <strong>
+                {settings.hasGeminiKey && settings.hasGenerationKey
+                  ? 'Gemini connected'
+                  : 'Connection incomplete'}
+              </strong>
+            </span>
+            <span className="muted" style={{ fontSize: '0.8125rem' }}>
+              Extraction: {settings.geminiModel} · Notes: {settings.generationProvider} ({settings.generationModel})
+            </span>
+          </div>
+          <p className="muted" style={{ margin: 0, fontSize: '0.875rem' }}>
             Saved locally in <code>data/settings.json</code>. Automatic fallback switches to healthy models if a primary model fails.
           </p>
         </div>
@@ -281,12 +306,12 @@ export function SettingsModal({ settings, onClose, onUpdated }: Props) {
           </div>
         )}
 
-        <div className="row" style={{ justifyContent: 'flex-end', marginTop: '1.25rem' }}>
-          <button type="button" className="stamp" onClick={handleTest} disabled={testing}>
-            {testing ? 'Testing...' : 'Test Connections'}
+        <div className="row" style={{ justifyContent: 'flex-end', marginTop: '24px' }}>
+          <button type="button" className="btn-ghost" onClick={handleTest} disabled={testing}>
+            {testing ? 'Testing...' : 'Test connections'}
           </button>
-          <button type="button" className="stamp active" onClick={handleSave} disabled={saving}>
-            {saving ? 'Saving...' : 'Save Settings'}
+          <button type="button" className="btn-row-primary" onClick={handleSave} disabled={saving}>
+            {saving ? 'Saving...' : 'Save settings'}
           </button>
         </div>
       </div>
