@@ -64,6 +64,22 @@ function paramStr(val: string | string[] | undefined): string {
   return Array.isArray(val) ? val[0] || '' : val || '';
 }
 
+subjectsRouter.param('id', (_req, res, next, val) => {
+  if (!/^[a-zA-Z0-9_-]{1,80}$/.test(String(val || ''))) {
+    res.status(400).json({ error: 'Subject ID is invalid.' });
+    return;
+  }
+  next();
+});
+
+subjectsRouter.param('materialId', (_req, res, next, val) => {
+  if (!/^[a-zA-Z0-9_-]{1,80}$/.test(String(val || ''))) {
+    res.status(400).json({ error: 'Material ID is invalid.' });
+    return;
+  }
+  next();
+});
+
 subjectsRouter.get('/', async (req, res) => {
   try {
     const summaries = await listSubjectSummaries(getWorkspaceId(req));
@@ -119,8 +135,20 @@ subjectsRouter.put('/:id/sync', async (req, res) => {
     const ws = getWorkspaceId(req);
     const id = paramStr(req.params.id);
     const incoming = req.body?.subject as SubjectWorkspace | undefined;
-    if (!incoming || typeof incoming !== 'object' || incoming.id !== id || !incoming.name) {
+    if (
+      !incoming ||
+      typeof incoming !== 'object' ||
+      incoming.id !== id ||
+      typeof incoming.name !== 'string' ||
+      !incoming.name.trim() ||
+      !Array.isArray(incoming.materials) ||
+      !Array.isArray(incoming.syllabusTopics)
+    ) {
       res.status(400).json({ error: 'Valid subject payload is required.' });
+      return;
+    }
+    if (JSON.stringify(incoming).length > 4 * 1024 * 1024) {
+      res.status(413).json({ error: 'Subject sync payload exceeds 4MB limit.' });
       return;
     }
     const existing = await getSubject(ws, id);

@@ -283,7 +283,7 @@ Rules:
       apiKey: params.apiKeys,
       primaryModel: params.primaryModel,
       role: 'extraction',
-      timeoutMs: 150_000,
+      timeoutMs: process.env.VERCEL ? 45_000 : 150_000,
       run: (client, model) =>
         client.models.generateContent({
           model,
@@ -614,7 +614,7 @@ export async function testGeminiConnection(): Promise<{
   if (geminiKeys.length === 0) {
     return { ok: false, model: settings.geminiModel, message: 'Missing Gemini API key.' };
   }
-  const { result: res, usedModel, usedKeyIndex, switchedFrom } = await runGeminiWithFallback({
+  const { result: res, usedModel, switchedFrom } = await runGeminiWithFallback({
     apiKey: geminiKeys,
     primaryModel: settings.geminiModel,
     role: 'extraction',
@@ -628,7 +628,7 @@ export async function testGeminiConnection(): Promise<{
     ok: Boolean(res.text),
     model: usedModel,
     message: switchedFrom
-      ? `${res.text?.trim() || 'Connected'} (key #${usedKeyIndex + 1}, switched from ${switchedFrom})`
-      : `${res.text?.trim() || 'Connected'}${geminiKeys.length > 1 ? ` (${geminiKeys.length} keys ready)` : ''}`,
+      ? `${res.text?.trim() || 'Connected'} (switched from ${switchedFrom})`
+      : res.text?.trim() || 'Connected',
   };
 }

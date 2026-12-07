@@ -127,7 +127,40 @@ const USER_SAFE_PREFIXES = [
   'At least one ',
   'Original binary file ',
   'The AI service is temporarily',
+  'AI quota ',
+  'The configured AI API key',
+  'The AI response took too long',
+  'Too many requests',
+  'Too many AI requests',
+  'Hourly AI request limit',
 ];
+
+export function classifyFailoverErrors(errors: string[]): string {
+  const joined = errors.join(' | ').toLowerCase();
+  if (
+    joined.includes('429') ||
+    joined.includes('resource_exhausted') ||
+    joined.includes('quota') ||
+    joined.includes('rate limit') ||
+    joined.includes('rate_limit')
+  ) {
+    return 'AI quota / rate limit reached right now. Please wait ~30-60s and try again (or add backup keys / enable billing).';
+  }
+  if (
+    joined.includes('401') ||
+    joined.includes('403') ||
+    joined.includes('api_key_invalid') ||
+    joined.includes('api key not valid') ||
+    joined.includes('invalid_api_key') ||
+    joined.includes('incorrect api key')
+  ) {
+    return 'The configured AI API key appears invalid or lacks permission. Please verify the key in Settings / Vercel env.';
+  }
+  if (joined.includes('timed out') || joined.includes('timeout')) {
+    return 'The AI response took too long for a single request. Try generating one topic at a time or uploading a smaller file.';
+  }
+  return 'The AI service is temporarily busy right now. Please try again in a moment.';
+}
 
 export function toUserFacingError(
   err: unknown,
@@ -172,20 +205,25 @@ export async function runGeminiWithFallback<T>(params: {
   }
 
   const candidates = uniqueModels(params.primaryModel, GEMINI_FALLBACK_MODELS);
-  const defaultTimeout = process.env.VERCEL ? 20_000 : 60_000;
-  const timeoutMs = params.timeoutMs ?? defaultTimeout;
-  const maxAttemptsPerKey = process.env.VERCEL ? 2 : candidates.length;
+  const defaultTimeout = process.env.VERCEL ? 44_000 : 90_000;
+  const maxAttemptTimeout = params.timeoutMs ?? defaultTimeout;
+  const maxAttemptsPerKey = candidates.length;
+  const deadlineAt = Date.now() + (process.env.VERCEL ? 53_000 : 240_000);
+  const errors: string[] = [];
   let lastError: unknown;
   let primaryWasPermanent = false;
 
   for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
     const ai = new GoogleGenAI({ apiKey: keys[keyIdx] });
     for (let i = 0; i < Math.min(candidates.length, maxAttemptsPerKey); i++) {
+      const remaining = deadlineAt - Date.now();
+      if (remaining < 2_500) break;
+      const attemptTimeout = Math.min(maxAttemptTimeout, remaining);
       const model = candidates[i];
       try {
         const result = await withTimeout(
           params.run(ai, model),
-          timeoutMs,
+          attemptTimeout,
           `Gemini ${params.role} (${model})`
         );
         const switched = keyIdx > 0 || i > 0;
@@ -216,17 +254,23 @@ export async function runGeminiWithFallback<T>(params: {
         };
       } catch (err) {
         lastError = err;
+        const msg = getErrorMessage(err);
+        errors.push(msg);
         if (keyIdx === 0 && i === 0) primaryWasPermanent = isPermanentModelError(err);
         const keyErr = isAuthOrKeyError(err);
         console.warn(
-          `[AutoFallback] Gemini ${params.role} key #${keyIdx + 1} (${model}) failed: ${getErrorMessage(err)}`
+          `[AutoFallback] Gemini ${params.role} key #${keyIdx + 1} (${model}) failed: ${msg}`
         );
         if (keyErr) break; // Dead/invalid key -> skip remaining models on this key and try next key
         if (!isRecoverableModelError(err) && keyIdx === keys.length - 1) throw err;
       }
     }
+    if (deadlineAt - Date.now() < 2_500) break;
   }
 
+  if (errors.length > 0) {
+    throw new Error(classifyFailoverErrors(errors));
+  }
   throw lastError;
 }
 

@@ -24,6 +24,7 @@ import {
   saveSettings,
 } from '../storage.js';
 import {
+  classifyFailoverErrors,
   getErrorMessage,
   isAuthOrKeyError,
   isPermanentModelError,
@@ -100,10 +101,14 @@ async function runWithGenerationFailover<T>(params: {
     throw new Error('The AI service is temporarily unavailable. Please try again shortly.');
   }
 
-  const timeoutMs = params.timeoutMs ?? (process.env.VERCEL ? 20_000 : 90_000);
+  const maxAttemptTimeout = params.timeoutMs ?? (process.env.VERCEL ? 44_000 : 90_000);
+  const deadlineAt = Date.now() + (process.env.VERCEL ? 53_000 : 240_000);
   const errors: string[] = [];
 
   for (let tIdx = 0; tIdx < targets.length; tIdx++) {
+    const remaining = deadlineAt - Date.now();
+    if (remaining < 2_500) break;
+    const timeoutMs = Math.min(maxAttemptTimeout, remaining);
     const target = targets[tIdx];
 
     if (target.provider === 'gemini') {
@@ -185,7 +190,7 @@ async function runWithGenerationFailover<T>(params: {
   }
 
   console.error(`[AutoFailover] All configured APIs failed: ${errors.join(' | ')}`);
-  throw new Error('The AI service is temporarily busy right now. Please try again in a moment.');
+  throw new Error(classifyFailoverErrors(errors));
 }
 
 async function getContextBudget(defaultChars: number): Promise<number> {
@@ -199,7 +204,7 @@ export async function generateJson<T>(
   validate?: (parsed: T) => void
 ): Promise<T> {
   const { result } = await runWithGenerationFailover<T>({
-    timeoutMs: process.env.VERCEL ? 22_000 : 90_000,
+    timeoutMs: process.env.VERCEL ? 44_000 : 90_000,
     runGemini: async (ai, model) => {
       const response = await ai.models.generateContent({
         model,
@@ -250,7 +255,7 @@ async function generateChat(
   messages: Array<{ role: 'user' | 'assistant'; content: string }>
 ): Promise<string> {
   const { result } = await runWithGenerationFailover<string>({
-    timeoutMs: process.env.VERCEL ? 18_000 : 60_000,
+    timeoutMs: process.env.VERCEL ? 35_000 : 60_000,
     runGemini: async (ai, model) => {
       const response = await ai.models.generateContent({
         model,

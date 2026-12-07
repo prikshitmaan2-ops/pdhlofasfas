@@ -19,10 +19,24 @@ dotenv.config();
 export const app = express();
 app.set('trust proxy', 1);
 
+const extraOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
 app.use(
-  cors({
-    origin: true,
-    allowedHeaders: ['Content-Type', 'X-Workspace-Id', 'X-Admin-Token'],
+  cors((req, callback) => {
+    const origin = req.header('origin');
+    const host = req.header('host');
+    const isAllowed =
+      !origin ||
+      (host && (origin === `https://${host}` || origin === `http://${host}`)) ||
+      /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin) ||
+      extraOrigins.includes(origin);
+    callback(null, {
+      origin: isAllowed ? origin || true : false,
+      allowedHeaders: ['Content-Type', 'X-Workspace-Id', 'X-Admin-Token'],
+    });
   })
 );
 app.use(express.json({ limit: '15mb' }));

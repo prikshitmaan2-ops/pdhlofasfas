@@ -36,6 +36,12 @@ export function sanitizeWorkspaceId(raw: string | undefined): string {
   return 'default-local';
 }
 
+export function sanitizeEntityId(raw: string | undefined): string {
+  const cleaned = (raw || '').trim();
+  if (/^[a-zA-Z0-9_-]{1,80}$/.test(cleaned)) return cleaned;
+  throw new Error('Subject ID is invalid.');
+}
+
 export function isRedisEnabled(): boolean {
   return USE_REDIS;
 }
@@ -483,13 +489,14 @@ export async function listSubjectSummaries(workspaceId: string): Promise<Subject
 
 export async function getSubject(workspaceId: string, id: string): Promise<SubjectWorkspace | null> {
   const ws = sanitizeWorkspaceId(workspaceId);
+  const safeId = sanitizeEntityId(id);
   if (USE_REDIS) {
-    return redisGetJson<SubjectWorkspace>(keySubject(ws, id));
+    return redisGetJson<SubjectWorkspace>(keySubject(ws, safeId));
   }
 
   await ensureDataDirs(ws);
   const { subjectsDir } = getWorkspacePaths(ws);
-  const filePath = path.join(subjectsDir, `${id}.json`);
+  const filePath = path.join(subjectsDir, `${safeId}.json`);
   try {
     const raw = await fs.readFile(filePath, 'utf-8');
     return JSON.parse(raw) as SubjectWorkspace;
@@ -503,39 +510,42 @@ export async function saveSubject(
   subject: SubjectWorkspace
 ): Promise<SubjectWorkspace> {
   const ws = sanitizeWorkspaceId(workspaceId);
+  const safeId = sanitizeEntityId(subject.id);
+  subject.id = safeId;
   subject.updatedAt = new Date().toISOString();
 
   if (USE_REDIS) {
     await Promise.all([
-      redisSetJson(keySubject(ws, subject.id), subject),
-      redisSetJson(keySubjectSummary(ws, subject.id), toSubjectSummary(subject)),
-      redisCmd(['SADD', keyWorkspaceIndex(ws), subject.id]),
+      redisSetJson(keySubject(ws, safeId), subject),
+      redisSetJson(keySubjectSummary(ws, safeId), toSubjectSummary(subject)),
+      redisCmd(['SADD', keyWorkspaceIndex(ws), safeId]),
     ]);
     return subject;
   }
 
   await ensureDataDirs(ws);
   const { subjectsDir } = getWorkspacePaths(ws);
-  const filePath = path.join(subjectsDir, `${subject.id}.json`);
+  const filePath = path.join(subjectsDir, `${safeId}.json`);
   await fs.writeFile(filePath, JSON.stringify(subject, null, 2), 'utf-8');
   return subject;
 }
 
 export async function deleteSubject(workspaceId: string, id: string): Promise<void> {
   const ws = sanitizeWorkspaceId(workspaceId);
+  const safeId = sanitizeEntityId(id);
   if (USE_REDIS) {
     await Promise.all([
-      redisCmd(['DEL', keySubject(ws, id)]),
-      redisCmd(['DEL', keySubjectSummary(ws, id)]),
-      redisCmd(['SREM', keyWorkspaceIndex(ws), id]),
+      redisCmd(['DEL', keySubject(ws, safeId)]),
+      redisCmd(['DEL', keySubjectSummary(ws, safeId)]),
+      redisCmd(['SREM', keyWorkspaceIndex(ws), safeId]),
     ]);
     return;
   }
 
   await ensureDataDirs(ws);
   const { subjectsDir, uploadsDir } = getWorkspacePaths(ws);
-  await fs.rm(path.join(subjectsDir, `${id}.json`), { force: true });
-  await fs.rm(path.join(uploadsDir, id), { recursive: true, force: true });
+  await fs.rm(path.join(subjectsDir, `${safeId}.json`), { force: true });
+  await fs.rm(path.join(uploadsDir, safeId), { recursive: true, force: true });
 }
 
 export async function saveUploadedFile(
@@ -546,12 +556,14 @@ export async function saveUploadedFile(
   buffer: Buffer
 ): Promise<string> {
   const ws = sanitizeWorkspaceId(workspaceId);
+  const safeSubjectId = sanitizeEntityId(subjectId);
+  const safeFileId = sanitizeEntityId(fileId);
   await ensureDataDirs(ws);
   const { uploadsDir } = getWorkspacePaths(ws);
-  const dir = path.join(uploadsDir, subjectId);
+  const dir = path.join(uploadsDir, safeSubjectId);
   await fs.mkdir(dir, { recursive: true });
   const safeName = originalName.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const target = path.join(dir, `${fileId}_${safeName}`);
+  const target = path.join(dir, `${safeFileId}_${safeName}`);
   await fs.writeFile(target, buffer);
   return target;
 }
@@ -562,11 +574,13 @@ export async function readUploadedFile(
   materialId: string
 ): Promise<Buffer | null> {
   const ws = sanitizeWorkspaceId(workspaceId);
+  const safeSubjectId = sanitizeEntityId(subjectId);
+  const safeMaterialId = sanitizeEntityId(materialId);
   const { uploadsDir } = getWorkspacePaths(ws);
-  const dir = path.join(uploadsDir, subjectId);
+  const dir = path.join(uploadsDir, safeSubjectId);
   try {
     const entries = await fs.readdir(dir);
-    const match = entries.find((e) => e.startsWith(`${materialId}_`));
+    const match = entries.find((e) => e.startsWith(`${safeMaterialId}_`));
     if (!match) return null;
     return await fs.readFile(path.join(dir, match));
   } catch {

@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { GenerationProvider } from '../../shared/types.js';
 import { testGeminiConnection } from '../ai/geminiExtractor.js';
+import { toUserFacingError } from '../ai/modelFallback.js';
 import { testOpenAIConnection } from '../ai/openaiProcessor.js';
 import { rateLimit } from '../middleware/requestContext.js';
 import {
@@ -79,7 +80,7 @@ settingsRouter.post(
       gemini:
         gemini.status === 'fulfilled'
           ? gemini.value
-          : { ok: false, model: '', message: (gemini.reason as Error)?.message || 'Gemini failed' },
+          : { ok: false, model: '', message: toUserFacingError(gemini.reason, 'Gemini check failed.') },
       generation:
         generation.status === 'fulfilled'
           ? generation.value
@@ -87,7 +88,7 @@ settingsRouter.post(
               ok: false,
               provider: '',
               model: '',
-              message: (generation.reason as Error)?.message || 'Generation engine failed',
+              message: toUserFacingError(generation.reason, 'Generation engine check failed.'),
             },
     });
   }
