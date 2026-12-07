@@ -325,7 +325,7 @@ function filterNotesForTopics(subject: SubjectWorkspace, topics: string[], maxCh
       for (const sp of subParts) {
         const lower = sp.toLowerCase();
         const phraseBonus = topics.reduce(
-          (acc, t) => (lower.includes(t.toLowerCase()) ? acc + 5 : acc),
+          (acc, t) => (lower.includes(t.toLowerCase()) ? acc + 12 : acc),
           0
         );
         const wordHits = keywords.reduce((acc, w) => (lower.includes(w) ? acc + 1 : acc), 0);
@@ -1023,8 +1023,8 @@ export async function generateTopicNotesWithAI(params: {
   const subtopicsList = expandSubtopics(rawSubtopics);
   const unit = params.unit || syllabusTopic?.unit || 'Core Unit';
 
-  const notesBudget = await getContextBudget(55000);
-  const batchBudget = Math.min(notesBudget, 140000);
+  const notesBudget = await getContextBudget(36000);
+  const batchBudget = Math.min(notesBudget, 85000);
   const syllabusText = collectMaterialText(params.subject, 'syllabus', 12000);
 
   const visualNotes = params.subject.materials
@@ -1054,18 +1054,25 @@ export async function generateTopicNotesWithAI(params: {
     keyTakeaways?: string[];
   };
 
-  // Batch into groups of up to 4 subtopics so every single subtopic gets deep, unhurried coverage
+  // Batch into small groups of 2 subtopics so EVERY subtopic gets deep, comprehensive, layman-friendly coverage
   const subtopicBatches: string[][] = [];
-  if (subtopicsList.length <= 4) {
+  if (subtopicsList.length <= 2) {
     subtopicBatches.push(subtopicsList);
   } else {
-    for (let i = 0; i < subtopicsList.length; i += 4) {
-      subtopicBatches.push(subtopicsList.slice(i, i + 4));
+    for (let i = 0; i < subtopicsList.length; i += 2) {
+      subtopicBatches.push(subtopicsList.slice(i, i + 2));
     }
   }
 
-  const batchResults = await Promise.all(
-    subtopicBatches.map(async (batchSubs, batchIdx) => {
+  const batchResults: RawNotesResponse[] = new Array(subtopicBatches.length);
+  const concurrencyLimit = 3;
+  let nextBatchIdx = 0;
+
+  async function processBatchWorker() {
+    while (true) {
+      const batchIdx = nextBatchIdx++;
+      if (batchIdx >= subtopicBatches.length) return;
+      const batchSubs = subtopicBatches[batchIdx];
       const searchTerms = batchSubs.length > 0 ? [params.topicTitle, ...batchSubs] : [params.topicTitle];
       const topicNotesText = filterNotesForTopics(params.subject, searchTerms, batchBudget);
 
@@ -1081,41 +1088,54 @@ export async function generateTopicNotesWithAI(params: {
         .join('\n');
 
       const resp = await generateJson<RawNotesResponse>(
-        `You are a clear, thorough, student-friendly study-notes writer.
-Your mission: cover EVERY assigned subtopic thoroughly (do not skip details from the uploaded notes) while keeping explanations simple and grounded in the student's UPLOADED NOTES.
+        `You are an extraordinary teacher who turns dense academic notes into comprehensive, crystal-clear, layman-friendly study notes.
+Your twin goals:
+1. LEAVE NOTHING OUT from UPLOADED NOTES (cover every definition, concept, rule, assumption, step, interpretation, advantage, limitation, comparison, and real-world/case example present for each assigned subtopic).
+2. EXPLAIN EVERYTHING IN PLAIN, EVERYDAY LAYMAN LANGUAGE — as if explaining to a smart friend for the first time, NOT copying dry textbook jargon.
 
-Strict Grounding & Formula Rules:
-1. Cover EVERY subtopic listed in ASSIGNED SUBTOPICS with its own dedicated entry in "subtopicNotes" — include all key points, definitions, mechanisms, steps, and examples present in the UPLOADED NOTES so nothing important is left out.
-2. Keep language simple and readable—do NOT pad with unrelated advanced jargon not in the uploaded notes.
-3. STRICT FORMULA RULE (CRITICAL): ONLY include a formula in "formulas[]" if that full algebraic/statistical equation EXPLICITLY appears in readable form in UPLOADED NOTES for that subtopic. If UPLOADED NOTES only name a concept/metric (e.g., "Cox & Snell R-square", "Nagelkerke", "Durbin-Watson", "Hosmer-Lemeshow", "Bonferroni"), or only give a numerical value from an example (e.g. "R^2 = 0.32", "d = 1.22"), or show garbled PDF characters where the equation is unreadable, return "formulas": []. NEVER supply or reconstruct formulas from memory, and NEVER put descriptive prose (e.g. "IS and LM intersect at (Y*, r*)") inside "formulas[]".
-4. If an assigned subtopic is missing from UPLOADED NOTES—or if a brief helpful outside point is NOT mentioned in UPLOADED NOTES—put that outside info ONLY inside "addOns": [...], never mixed into the main explanation.
-5. Use clean markdown + KaTeX math ($...$ inline, $$...$$ block on its own line with blank lines around it). Always wrap math symbols/variables in $...$, and keep plain English text clean and readable (never cram multiple block equations onto one line).
-6. Include a "figure" object when a concept benefits from a visual diagram/graph:
+Teaching, Clarity & Grounding Rules:
+1. **Comprehensive Depth (No Skimming!):**
+   - Create a dedicated "subtopicNotes" entry for EVERY assigned subtopic. If ASSIGNED SUBTOPICS is empty or broad, split the uploaded material into 3-6 complete, well-structured subtopics covering every section in UPLOADED NOTES.
+   - Include ALL details from UPLOADED NOTES: key definitions, why it matters, how it works step-by-step, assumptions/conditions, how to read/interpret values or outputs, pros/cons, and any examples/case studies.
+2. **Layman Language Rule (Super Easy to Understand):**
+   - In "bigIdea", open with a super clear 1-2 sentence plain-English intuition or real-life analogy ("In simple words..." / "Think of this like...").
+   - In "explanation", write in warm, straightforward, conversational English. Whenever you mention a technical term from the notes, **immediately explain what it actually means in simple everyday words** (e.g., *"multicollinearity (simply when two predictor variables tell the same story and confuse the model)"*).
+   - Break explanations up cleanly with short paragraphs, **bold key takeaways**, subheadings (\`#### ...\`), and bullet/numbered lists so it's easy to scan and never a wall of dense prose.
+3. **STRICT FORMULA RULE (CRITICAL):**
+   - ONLY include a formula in "formulas[]" if that full algebraic/statistical equation EXPLICITLY appears in readable form in UPLOADED NOTES for that subtopic.
+   - If UPLOADED NOTES only name a concept/metric (e.g., "Cox & Snell R-square", "Nagelkerke", "Durbin-Watson", "Hosmer-Lemeshow", "Bonferroni"), or only give a numerical sample value (e.g. "R^2 = 0.32", "d = 1.22"), or show garbled PDF characters, return "formulas": [].
+   - NEVER reconstruct formulas from memory, and NEVER put descriptive prose (e.g. "IS and LM intersect at (Y*, r*)") inside "formulas[]".
+4. **Add-ons Separation:** If a helpful outside analogy/background point or missing subtopic isn't mentioned in UPLOADED NOTES, keep outside facts cleanly inside "addOns": [...].
+5. **Formatting:** Use clean markdown + KaTeX math ($...$ inline, $$...$$ block on its own line with blank lines around it). Never cram multiple block equations onto one line.
+6. **Worked Examples & Exam Tips:**
+   - In "workedExample", walk through any numerical/case/code example from UPLOADED NOTES step by step in plain words explaining *what each number tells us*. (Omit only if no example exists.)
+   - In "examTips", give practical, plain-English tips on how to interpret numbers, spot traps, and answer exam questions accurately.
+7. Include a "figure" object when a visual helps:
    - kind: "flow" | "hierarchy" | "cycle" | "axes" | "comparison"
    - nodes: 2 to 5 concise labeled nodes ({ "id": "n1", "label": "Short title", "sublabel": "Brief note", "highlight": true/false })
    - edges: optional connections ([{ "from": "n1", "to": "n2", "label": "step" }])
    - axes (only if kind="axes"): { "xLabel": string, "yLabel": string, "curveHint": "rising"|"falling"|"bell"|"wave"|"u_shape", "points": [{ "x": 0-100, "y": 0-100, "label": string }] }
-7. Return ONLY valid JSON:
+8. Return ONLY valid JSON:
 {
-  ${batchIdx === 0 ? '"overview": "2-3 sentence overview of what this topic covers.",' : ''}
+  ${batchIdx === 0 ? '"overview": "2-3 plain-English sentences explaining what this whole topic is about and why it matters.",' : ''}
   "subtopicNotes": [
     {
       "title": "Subtopic title",
-      "bigIdea": "1-2 simple sentences capturing the core idea.",
-      "explanation": "Thorough yet easy-to-read explanation covering all relevant details from the uploaded notes.",
+      "bigIdea": "1-2 simple layman sentences capturing the core idea / real-world intuition.",
+      "explanation": "Thorough, easy-to-read breakdown in layman language with subheadings and bullets covering every detail in the uploaded notes.",
       "formulas": [ { "name": string, "latex": string, "variables": string, "whenToUse": string } ],
       "figure": { "title": string, "caption": string, "kind": "flow"|"hierarchy"|"cycle"|"axes"|"comparison", "nodes": [...], "edges": [...], "axes": {...} },
-      "workedExample": "Step-by-step example from the notes if present (omit if none).",
-      "examTips": ["Practical exam tip or watch-out from the notes"],
+      "workedExample": "Plain-English step-by-step walkthrough of the example from the notes (omit if none).",
+      "examTips": ["Practical plain-English exam tip or interpretation rule from the notes"],
       "addOns": ["Any helpful point NOT mentioned in uploaded notes (or empty [])"]
     }
-  ]${batchIdx === 0 ? ',\n  "keyTakeaways": ["Concise revision bullet 1", "Concise revision bullet 2"]' : ''}
+  ]${batchIdx === 0 ? ',\n  "keyTakeaways": ["Plain-English revision bullet 1", "Plain-English revision bullet 2"]' : ''}
 }`,
         `SUBJECT: ${params.subject.name}
 UNIT: ${unit}
 TOPIC: ${params.topicTitle}
 ASSIGNED SUBTOPICS FOR THIS BATCH (${batchIdx + 1}/${subtopicBatches.length}): ${
-          batchSubs.length ? batchSubs.join(' | ') : '(Infer clean complete subtopics covering the uploaded notes for this topic)'
+          batchSubs.length ? batchSubs.join(' | ') : '(Break the uploaded notes for this topic into 3-6 thorough, complete subtopics)'
         }
 
 ${syllabusText ? `SYLLABUS CONTEXT:\n${syllabusText}\n` : ''}
@@ -1135,8 +1155,14 @@ UPLOADED NOTES:\n${topicNotesText || '(No notes uploaded for this topic yet — 
           }
         }
       }
-      return resp;
-    })
+      batchResults[batchIdx] = resp;
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrencyLimit, subtopicBatches.length) }, () =>
+      processBatchWorker()
+    )
   );
 
   const combinedRawSubs = batchResults.flatMap((r) => r.subtopicNotes || []);
