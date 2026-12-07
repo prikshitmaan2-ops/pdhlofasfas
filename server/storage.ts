@@ -1,14 +1,22 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { AppSettings, GenerationProvider, PublicAppSettings, SubjectWorkspace } from '../shared/types.js';
+import {
+  AppSettings,
+  GenerationProvider,
+  PublicAppSettings,
+  SubjectSummary,
+  SubjectWorkspace,
+} from '../shared/types.js';
 
 const IS_VERCEL = Boolean(process.env.VERCEL);
 const DATA_DIR = IS_VERCEL
   ? path.join(os.tmpdir(), 'study-copilot-data')
   : path.resolve(process.cwd(), 'data');
-const SUBJECTS_DIR = path.join(DATA_DIR, 'subjects');
-const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+const LEGACY_SUBJECTS_DIR = path.join(DATA_DIR, 'subjects');
+const LEGACY_UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+const WORKSPACES_DIR = path.join(DATA_DIR, 'workspaces');
+const LEGACY_MIGRATED_MARKER = path.join(WORKSPACES_DIR, '.legacy_migrated');
 const SETTINGS_PATH = path.join(DATA_DIR, 'settings.json');
 
 const REDIS_URL = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || '';
@@ -16,8 +24,32 @@ const REDIS_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_
 const USE_REDIS = Boolean(REDIS_URL && REDIS_TOKEN);
 
 const KEY_SETTINGS = 'studycopilot:settings';
-const KEY_SUBJECTS_INDEX = 'studycopilot:subjects:index';
-const keySubject = (id: string) => `studycopilot:subject:${id}`;
+const keyWorkspaceIndex = (workspaceId: string) => `studycopilot:ws:${workspaceId}:subjects`;
+const keySubject = (workspaceId: string, id: string) =>
+  `studycopilot:ws:${workspaceId}:subject:${id}`;
+const keySubjectSummary = (workspaceId: string, id: string) =>
+  `studycopilot:ws:${workspaceId}:summary:${id}`;
+
+export function sanitizeWorkspaceId(raw: string | undefined): string {
+  const cleaned = (raw || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+  if (cleaned.length >= 8 && cleaned.length <= 64) return cleaned;
+  return 'default-local';
+}
+
+export function isRedisEnabled(): boolean {
+  return USE_REDIS;
+}
+
+export function isSettingsLocked(): boolean {
+  if (process.env.LOCK_PUBLIC_SETTINGS === 'false') return false;
+  return IS_VERCEL || process.env.LOCK_PUBLIC_SETTINGS === 'true' || Boolean(process.env.SETTINGS_ADMIN_TOKEN);
+}
+
+export function hasValidAdminToken(token: string | undefined): boolean {
+  const expected = process.env.SETTINGS_ADMIN_TOKEN?.trim();
+  if (!expected) return !IS_VERCEL && process.env.LOCK_PUBLIC_SETTINGS !== 'true';
+  return Boolean(token && token.trim() === expected);
+}
 
 export function getStorageMode(): 'redis' | 'tmp_ephemeral' | 'local' {
   if (USE_REDIS) return 'redis';
@@ -25,7 +57,7 @@ export function getStorageMode(): 'redis' | 'tmp_ephemeral' | 'local' {
   return 'local';
 }
 
-async function redisCmd<T = unknown>(command: Array<string>): Promise<T> {
+export async function redisCmd<T = unknown>(command: Array<string | number>): Promise<T> {
   const res = await fetch(REDIS_URL, {
     method: 'POST',
     headers: {
@@ -42,6 +74,15 @@ async function redisCmd<T = unknown>(command: Array<string>): Promise<T> {
   return data.result as T;
 }
 
+/** Atomic fixed-window counter in Upstash Redis for distributed rate limiting. */
+export async function incrementRateCounter(key: string, windowSeconds: number): Promise<number> {
+  const count = await redisCmd<number>(['INCR', key]);
+  if (count === 1) {
+    await redisCmd(['EXPIRE', key, windowSeconds]);
+  }
+  return count;
+}
+
 async function redisGetJson<T>(key: string): Promise<T | null> {
   const raw = await redisCmd<string | null>(['GET', key]);
   if (!raw) return null;
@@ -56,10 +97,62 @@ async function redisSetJson(key: string, value: unknown): Promise<void> {
   await redisCmd(['SET', key, JSON.stringify(value)]);
 }
 
-export async function ensureDataDirs(): Promise<void> {
+function getWorkspacePaths(workspaceId: string) {
+  const ws = sanitizeWorkspaceId(workspaceId);
+  const root = path.join(WORKSPACES_DIR, ws);
+  return {
+    root,
+    subjectsDir: path.join(root, 'subjects'),
+    uploadsDir: path.join(root, 'uploads'),
+  };
+}
+
+let legacyMigrationPromise: Promise<void> | null = null;
+
+async function migrateLegacyLocalDataIfNeeded(workspaceId: string): Promise<void> {
+  if (USE_REDIS || IS_VERCEL) return;
+  if (!legacyMigrationPromise) {
+    legacyMigrationPromise = (async () => {
+      await fs.mkdir(WORKSPACES_DIR, { recursive: true });
+      const alreadyMigrated = await fs
+        .access(LEGACY_MIGRATED_MARKER)
+        .then(() => true)
+        .catch(() => false);
+      if (alreadyMigrated) return;
+
+      const legacyFiles = await fs.readdir(LEGACY_SUBJECTS_DIR).catch(() => [] as string[]);
+      const jsonFiles = legacyFiles.filter((f) => f.endsWith('.json'));
+      if (jsonFiles.length > 0) {
+        const { subjectsDir, uploadsDir } = getWorkspacePaths(workspaceId);
+        await fs.mkdir(subjectsDir, { recursive: true });
+        await fs.mkdir(uploadsDir, { recursive: true });
+        for (const f of jsonFiles) {
+          const dest = path.join(subjectsDir, f);
+          const exists = await fs
+            .access(dest)
+            .then(() => true)
+            .catch(() => false);
+          if (!exists) {
+            await fs.copyFile(path.join(LEGACY_SUBJECTS_DIR, f), dest).catch(() => {});
+          }
+        }
+        await fs.cp(LEGACY_UPLOADS_DIR, uploadsDir, { recursive: true, force: false }).catch(() => {});
+      }
+      await fs.writeFile(LEGACY_MIGRATED_MARKER, new Date().toISOString(), 'utf-8').catch(() => {});
+    })();
+  }
+  await legacyMigrationPromise;
+}
+
+export async function ensureDataDirs(workspaceId?: string): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
-  await fs.mkdir(SUBJECTS_DIR, { recursive: true });
-  await fs.mkdir(UPLOADS_DIR, { recursive: true });
+  await fs.mkdir(WORKSPACES_DIR, { recursive: true });
+  if (workspaceId) {
+    await migrateLegacyLocalDataIfNeeded(workspaceId);
+    const { subjectsDir, uploadsDir } = getWorkspacePaths(workspaceId);
+    await fs.mkdir(subjectsDir, { recursive: true });
+    await fs.mkdir(uploadsDir, { recursive: true });
+  }
 }
 
 function maskKey(key: string): string {
@@ -230,6 +323,7 @@ export async function getPublicSettings(): Promise<PublicAppSettings> {
   const geminiKeys = getGeminiApiKeys(s);
   const activeGenKeys = usesGeminiKey ? geminiKeys : getProviderKeyPool(s.generationProvider, s);
   const effectiveKey = activeGenKeys[0] || '';
+  const locked = isSettingsLocked();
 
   const allProviders: GenerationProvider[] = ['gemini', 'groq', 'openrouter', 'openai', 'ollama'];
   const failoverSummary = allProviders
@@ -238,8 +332,11 @@ export async function getPublicSettings(): Promise<PublicAppSettings> {
 
   return {
     hasGeminiKey: geminiKeys.length > 0,
-    geminiKeyPreview:
-      geminiKeys.length > 1
+    geminiKeyPreview: locked
+      ? geminiKeys.length > 0
+        ? 'Managed by server'
+        : ''
+      : geminiKeys.length > 1
         ? `${maskKey(geminiKeys[0])} (+${geminiKeys.length - 1} backup)`
         : maskKey(geminiKeys[0] || ''),
     geminiModel: s.geminiModel,
@@ -249,16 +346,22 @@ export async function getPublicSettings(): Promise<PublicAppSettings> {
       : activeGenKeys.length > 0 || failoverSummary.length > 0,
     generationKeyPreview: noKeyNeeded
       ? 'Local (no key)'
-      : activeGenKeys.length > 1
-        ? `${maskKey(effectiveKey)} (+${activeGenKeys.length - 1} backup)`
-        : effectiveKey
-          ? maskKey(effectiveKey)
-          : failoverSummary[0]
-            ? `Auto -> ${failoverSummary[0].provider}`
-            : '',
+      : locked
+        ? activeGenKeys.length > 0 || failoverSummary.length > 0
+          ? 'Managed by server'
+          : ''
+        : activeGenKeys.length > 1
+          ? `${maskKey(effectiveKey)} (+${activeGenKeys.length - 1} backup)`
+          : effectiveKey
+            ? maskKey(effectiveKey)
+            : failoverSummary[0]
+              ? `Auto -> ${failoverSummary[0].provider}`
+              : '',
     generationModel: s.generationModel,
-    generationBaseUrl: s.generationBaseUrl,
-    failoverSummary,
+    generationBaseUrl: locked ? '' : s.generationBaseUrl,
+    failoverSummary: locked ? undefined : failoverSummary,
+    settingsLocked: locked,
+    isManagedByServer: locked,
   };
 }
 
@@ -305,22 +408,46 @@ export function saveSettings(patch: Partial<AppSettings>): Promise<PublicAppSett
   return task;
 }
 
-export async function listSubjects(): Promise<SubjectWorkspace[]> {
+export function toSubjectSummary(subject: SubjectWorkspace): SubjectSummary {
+  return {
+    id: subject.id,
+    name: subject.name,
+    description: subject.description,
+    createdAt: subject.createdAt,
+    updatedAt: subject.updatedAt,
+    counts: {
+      materials: subject.materials.length,
+      syllabusTopics: subject.syllabusTopics.length,
+      topicNotes: Object.keys(subject.topicNotes || {}).length,
+      formulas: subject.formulas.length,
+      flashcards: subject.flashcards.length,
+      tests: subject.tests.length,
+      hasPastPaperAnalysis: Boolean(subject.pastPaperAnalysis),
+    },
+  };
+}
+
+export async function listSubjects(workspaceId: string): Promise<SubjectWorkspace[]> {
+  const ws = sanitizeWorkspaceId(workspaceId);
   if (USE_REDIS) {
-    const ids = (await redisGetJson<string[]>(KEY_SUBJECTS_INDEX)) || [];
-    const results = await Promise.all(ids.map((id) => redisGetJson<SubjectWorkspace>(keySubject(id))));
+    const ids = (await redisCmd<string[]>(['SMEMBERS', keyWorkspaceIndex(ws)])) || [];
+    if (ids.length === 0) return [];
+    const results = await Promise.all(
+      ids.map((id) => redisGetJson<SubjectWorkspace>(keySubject(ws, id)))
+    );
     return results
       .filter((s): s is SubjectWorkspace => Boolean(s))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  await ensureDataDirs();
-  const files = await fs.readdir(SUBJECTS_DIR);
+  await ensureDataDirs(ws);
+  const { subjectsDir } = getWorkspacePaths(ws);
+  const files = await fs.readdir(subjectsDir);
   const subjects: SubjectWorkspace[] = [];
   for (const file of files) {
     if (!file.endsWith('.json')) continue;
     try {
-      const raw = await fs.readFile(path.join(SUBJECTS_DIR, file), 'utf-8');
+      const raw = await fs.readFile(path.join(subjectsDir, file), 'utf-8');
       subjects.push(JSON.parse(raw) as SubjectWorkspace);
     } catch {
       // Skip malformed subject file
@@ -329,13 +456,40 @@ export async function listSubjects(): Promise<SubjectWorkspace[]> {
   return subjects.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
-export async function getSubject(id: string): Promise<SubjectWorkspace | null> {
+export async function listSubjectSummaries(workspaceId: string): Promise<SubjectSummary[]> {
+  const ws = sanitizeWorkspaceId(workspaceId);
   if (USE_REDIS) {
-    return redisGetJson<SubjectWorkspace>(keySubject(id));
+    const ids = (await redisCmd<string[]>(['SMEMBERS', keyWorkspaceIndex(ws)])) || [];
+    if (ids.length === 0) return [];
+    const results = await Promise.all(
+      ids.map(async (id) => {
+        const cached = await redisGetJson<SubjectSummary>(keySubjectSummary(ws, id));
+        if (cached) return cached;
+        const full = await redisGetJson<SubjectWorkspace>(keySubject(ws, id));
+        if (!full) return null;
+        const summary = toSubjectSummary(full);
+        await redisSetJson(keySubjectSummary(ws, id), summary).catch(() => {});
+        return summary;
+      })
+    );
+    return results
+      .filter((s): s is SubjectSummary => Boolean(s))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  await ensureDataDirs();
-  const filePath = path.join(SUBJECTS_DIR, `${id}.json`);
+  const fullList = await listSubjects(workspaceId);
+  return fullList.map(toSubjectSummary);
+}
+
+export async function getSubject(workspaceId: string, id: string): Promise<SubjectWorkspace | null> {
+  const ws = sanitizeWorkspaceId(workspaceId);
+  if (USE_REDIS) {
+    return redisGetJson<SubjectWorkspace>(keySubject(ws, id));
+  }
+
+  await ensureDataDirs(ws);
+  const { subjectsDir } = getWorkspacePaths(ws);
+  const filePath = path.join(subjectsDir, `${id}.json`);
   try {
     const raw = await fs.readFile(filePath, 'utf-8');
     return JSON.parse(raw) as SubjectWorkspace;
@@ -344,47 +498,57 @@ export async function getSubject(id: string): Promise<SubjectWorkspace | null> {
   }
 }
 
-export async function saveSubject(subject: SubjectWorkspace): Promise<SubjectWorkspace> {
+export async function saveSubject(
+  workspaceId: string,
+  subject: SubjectWorkspace
+): Promise<SubjectWorkspace> {
+  const ws = sanitizeWorkspaceId(workspaceId);
   subject.updatedAt = new Date().toISOString();
 
   if (USE_REDIS) {
-    await redisSetJson(keySubject(subject.id), subject);
-    const ids = (await redisGetJson<string[]>(KEY_SUBJECTS_INDEX)) || [];
-    if (!ids.includes(subject.id)) {
-      await redisSetJson(KEY_SUBJECTS_INDEX, [subject.id, ...ids]);
-    }
+    await Promise.all([
+      redisSetJson(keySubject(ws, subject.id), subject),
+      redisSetJson(keySubjectSummary(ws, subject.id), toSubjectSummary(subject)),
+      redisCmd(['SADD', keyWorkspaceIndex(ws), subject.id]),
+    ]);
     return subject;
   }
 
-  await ensureDataDirs();
-  const filePath = path.join(SUBJECTS_DIR, `${subject.id}.json`);
+  await ensureDataDirs(ws);
+  const { subjectsDir } = getWorkspacePaths(ws);
+  const filePath = path.join(subjectsDir, `${subject.id}.json`);
   await fs.writeFile(filePath, JSON.stringify(subject, null, 2), 'utf-8');
   return subject;
 }
 
-export async function deleteSubject(id: string): Promise<void> {
+export async function deleteSubject(workspaceId: string, id: string): Promise<void> {
+  const ws = sanitizeWorkspaceId(workspaceId);
   if (USE_REDIS) {
-    await redisCmd(['DEL', keySubject(id)]);
-    const ids = (await redisGetJson<string[]>(KEY_SUBJECTS_INDEX)) || [];
-    await redisSetJson(
-      KEY_SUBJECTS_INDEX,
-      ids.filter((x) => x !== id)
-    );
+    await Promise.all([
+      redisCmd(['DEL', keySubject(ws, id)]),
+      redisCmd(['DEL', keySubjectSummary(ws, id)]),
+      redisCmd(['SREM', keyWorkspaceIndex(ws), id]),
+    ]);
     return;
   }
 
-  await ensureDataDirs();
-  await fs.rm(path.join(SUBJECTS_DIR, `${id}.json`), { force: true });
-  await fs.rm(path.join(UPLOADS_DIR, id), { recursive: true, force: true });
+  await ensureDataDirs(ws);
+  const { subjectsDir, uploadsDir } = getWorkspacePaths(ws);
+  await fs.rm(path.join(subjectsDir, `${id}.json`), { force: true });
+  await fs.rm(path.join(uploadsDir, id), { recursive: true, force: true });
 }
 
 export async function saveUploadedFile(
+  workspaceId: string,
   subjectId: string,
   fileId: string,
   originalName: string,
   buffer: Buffer
 ): Promise<string> {
-  const dir = path.join(UPLOADS_DIR, subjectId);
+  const ws = sanitizeWorkspaceId(workspaceId);
+  await ensureDataDirs(ws);
+  const { uploadsDir } = getWorkspacePaths(ws);
+  const dir = path.join(uploadsDir, subjectId);
   await fs.mkdir(dir, { recursive: true });
   const safeName = originalName.replace(/[^a-zA-Z0-9._-]/g, '_');
   const target = path.join(dir, `${fileId}_${safeName}`);
@@ -393,10 +557,13 @@ export async function saveUploadedFile(
 }
 
 export async function readUploadedFile(
+  workspaceId: string,
   subjectId: string,
   materialId: string
 ): Promise<Buffer | null> {
-  const dir = path.join(UPLOADS_DIR, subjectId);
+  const ws = sanitizeWorkspaceId(workspaceId);
+  const { uploadsDir } = getWorkspacePaths(ws);
+  const dir = path.join(uploadsDir, subjectId);
   try {
     const entries = await fs.readdir(dir);
     const match = entries.find((e) => e.startsWith(`${materialId}_`));

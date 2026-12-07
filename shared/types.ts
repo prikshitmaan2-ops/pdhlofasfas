@@ -205,6 +205,23 @@ export interface TopicStudyNotes {
   generalFollowUps: NotesFollowUp[];
 }
 
+export interface SubjectSummary {
+  id: string;
+  name: string;
+  description: string;
+  createdAt: string;
+  updatedAt: string;
+  counts: {
+    materials: number;
+    syllabusTopics: number;
+    topicNotes: number;
+    formulas: number;
+    flashcards: number;
+    tests: number;
+    hasPastPaperAnalysis: boolean;
+  };
+}
+
 export interface SubjectWorkspace {
   id: string;
   name: string;
@@ -242,4 +259,6 @@ export interface PublicAppSettings {
   generationModel: string;
   generationBaseUrl: string;
   failoverSummary?: Array<{ provider: GenerationProvider; keyCount: number }>;
+  settingsLocked?: boolean;
+  isManagedByServer?: boolean;
 }

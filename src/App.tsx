@@ -1,7 +1,14 @@
 import { Check, Lock, Moon, Settings, Sun } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { PublicAppSettings, SubjectWorkspace, SyllabusTopic } from '../shared/types';
-import { api, forgetSubject, getCachedSubjects, rememberSubjects } from './api';
+import { PublicAppSettings, SubjectSummary, SubjectWorkspace, SyllabusTopic } from '../shared/types';
+import {
+  api,
+  forgetSubject,
+  getCachedSubjects,
+  rememberSubjects,
+  syncSubjectToServer,
+  toSubjectSummary,
+} from './api';
 import { FlashcardsTab } from './components/FlashcardsTab';
 import { FormulasTab } from './components/FormulasTab';
 import { MaterialsTab } from './components/MaterialsTab';
@@ -18,13 +25,16 @@ export default function App() {
   const [settings, setSettings] = useState<PublicAppSettings | null>(null);
   const [showSettings, setShowSettings] = useState(false);
 
-  const [subjects, setSubjects] = useState<SubjectWorkspace[]>([]);
+  const [subjects, setSubjects] = useState<SubjectSummary[]>([]);
+  const [subjectDetails, setSubjectDetails] = useState<Record<string, SubjectWorkspace>>({});
+  const [loadingSubjects, setLoadingSubjects] = useState(true);
+  const [loadingSubjectId, setLoadingSubjectId] = useState<string | null>(null);
   const [activeSubjectId, setActiveSubjectId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>('materials');
   const [tutorTopic, setTutorTopic] = useState<SyllabusTopic | null>(null);
 
   const [showNewSubject, setShowNewSubject] = useState(false);
-  const [confirmDeleteSubject, setConfirmDeleteSubject] = useState<SubjectWorkspace | null>(null);
+  const [confirmDeleteSubject, setConfirmDeleteSubject] = useState<SubjectSummary | null>(null);
   const [newName, setNewName] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [error, setError] = useState('');
@@ -48,32 +58,58 @@ export default function App() {
 
   useEffect(() => {
     Promise.all([api.getSettings(), api.listSubjects()])
-      .then(([s, subs]) => {
+      .then(async ([s, subs]) => {
         setSettings(s);
         if (subs.length > 0) {
-          rememberSubjects(subs);
           setSubjects(subs);
           setActiveSubjectId(subs[0].id);
         } else {
           const cached = getCachedSubjects();
           if (cached.length > 0) {
-            setSubjects(cached);
+            const detailMap: Record<string, SubjectWorkspace> = {};
+            for (const sub of cached) {
+              detailMap[sub.id] = sub;
+              syncSubjectToServer(sub).catch(() => {});
+            }
+            setSubjectDetails(detailMap);
+            setSubjects(cached.map(toSubjectSummary));
             setActiveSubjectId(cached[0].id);
-            cached.forEach((sub) => {
-              fetch(`/api/subjects/${sub.id}/sync`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ subject: sub }),
-              }).catch(() => {});
-            });
           } else {
-            setSubjects(subs);
+            setSubjects([]);
           }
         }
-        if (!s.hasGeminiKey || !s.hasGenerationKey) setShowSettings(true);
+        if (!s.hasGeminiKey || !s.hasGenerationKey) {
+          if (s.settingsLocked) {
+            setError('AI keys are not configured on this server yet. Contact the site administrator.');
+          } else {
+            setShowSettings(true);
+          }
+        }
       })
-      .catch((err) => setError((err as Error).message));
+      .catch((err) => setError((err as Error).message))
+      .finally(() => setLoadingSubjects(false));
   }, []);
+
+  useEffect(() => {
+    if (!activeSubjectId || subjectDetails[activeSubjectId]) return;
+    let cancelled = false;
+    setLoadingSubjectId(activeSubjectId);
+    api
+      .getSubject(activeSubjectId)
+      .then((full) => {
+        if (cancelled) return;
+        setSubjectDetails((prev) => ({ ...prev, [full.id]: full }));
+      })
+      .catch((err) => {
+        if (!cancelled) setError((err as Error).message);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingSubjectId((prev) => (prev === activeSubjectId ? null : prev));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSubjectId, subjectDetails]);
 
   useEffect(() => {
     if (typeof window !== 'undefined' && window.innerWidth <= 820 && activeStepRef.current) {
@@ -81,13 +117,16 @@ export default function App() {
     }
   }, [activeTab, activeSubjectId]);
 
-  const activeSubject = subjects.find((s) => s.id === activeSubjectId) || null;
+  const activeSummary = subjects.find((s) => s.id === activeSubjectId) || null;
+  const activeSubject = activeSubjectId ? subjectDetails[activeSubjectId] || null : null;
 
   function updateSubjectInList(updated: SubjectWorkspace) {
     rememberSubjects([updated]);
+    setSubjectDetails((prev) => ({ ...prev, [updated.id]: updated }));
+    const summary = toSubjectSummary(updated);
     setSubjects((prev) => {
       const exists = prev.some((s) => s.id === updated.id);
-      return exists ? prev.map((s) => (s.id === updated.id ? updated : s)) : [updated, ...prev];
+      return exists ? prev.map((s) => (s.id === updated.id ? summary : s)) : [summary, ...prev];
     });
   }
 
@@ -97,7 +136,8 @@ export default function App() {
     try {
       const created = await api.createSubject(newName.trim(), newDesc.trim());
       rememberSubjects([created]);
-      setSubjects((prev) => [created, ...prev]);
+      setSubjectDetails((prev) => ({ ...prev, [created.id]: created }));
+      setSubjects((prev) => [toSubjectSummary(created), ...prev]);
       setActiveSubjectId(created.id);
       setActiveTab('materials');
       setNewName('');
@@ -112,6 +152,11 @@ export default function App() {
     try {
       forgetSubject(id);
       await api.deleteSubject(id);
+      setSubjectDetails((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       setSubjects((prev) => {
         const next = prev.filter((s) => s.id !== id);
         if (activeSubjectId === id) {
@@ -278,7 +323,11 @@ export default function App() {
           </div>
         )}
 
-        {!activeSubject ? (
+        {loadingSubjects ? (
+          <section className="sheet empty-stage" aria-label="Loading workspace">
+            <h2 className="empty-stage-title">Loading your subjects...</h2>
+          </section>
+        ) : subjects.length === 0 ? (
           <OnboardingEmpty
             heading="Create your first subject to begin"
             description="Add a subject folder to upload your syllabus or notes and build your study kit."
@@ -286,6 +335,12 @@ export default function App() {
             onAction={() => setShowNewSubject(true)}
             bubble="Ready when you are!"
           />
+        ) : !activeSubject || loadingSubjectId === activeSubjectId ? (
+          <section className="sheet empty-stage" aria-label="Loading subject">
+            <h2 className="empty-stage-title">
+              Loading {activeSummary?.name || 'subject'}...
+            </h2>
+          </section>
         ) : (
           <div className="app-layout">
             <aside className="side-rail" aria-label="Study sections">

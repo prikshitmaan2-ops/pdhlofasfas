@@ -22,11 +22,12 @@ import {
 import {
   deleteSubject,
   getSubject,
-  listSubjects,
+  listSubjectSummaries,
   readUploadedFile,
   saveSubject,
   saveUploadedFile,
 } from '../storage.js';
+import { getWorkspaceId, rateLimit } from '../middleware/requestContext.js';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -35,14 +36,38 @@ const upload = multer({
 
 export const subjectsRouter = Router();
 
+const crudLimiter = rateLimit({
+  bucket: 'subjects_crud',
+  maxRequests: 120,
+  windowSeconds: 60,
+});
+
+const aiBurstLimiter = rateLimit({
+  bucket: 'ai_min',
+  maxRequests: 25,
+  windowSeconds: 60,
+  message: 'Too many AI requests in a short time.',
+});
+
+const aiHourlyLimiter = rateLimit({
+  bucket: 'ai_hour',
+  maxRequests: 180,
+  windowSeconds: 3600,
+  message: 'Hourly AI request limit reached for this workspace.',
+});
+
+const aiGuard = [aiBurstLimiter, aiHourlyLimiter];
+
+subjectsRouter.use(crudLimiter);
+
 function paramStr(val: string | string[] | undefined): string {
   return Array.isArray(val) ? val[0] || '' : val || '';
 }
 
-subjectsRouter.get('/', async (_req, res) => {
+subjectsRouter.get('/', async (req, res) => {
   try {
-    const subjects = await listSubjects();
-    res.json(subjects);
+    const summaries = await listSubjectSummaries(getWorkspaceId(req));
+    res.json(summaries);
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
   }
@@ -50,6 +75,7 @@ subjectsRouter.get('/', async (_req, res) => {
 
 subjectsRouter.post('/', async (req, res) => {
   try {
+    const ws = getWorkspaceId(req);
     const name = String(req.body?.name || '').trim();
     const description = String(req.body?.description || '').trim();
     if (!name) {
@@ -71,7 +97,7 @@ subjectsRouter.post('/', async (req, res) => {
       pastPaperAnalysis: null,
       tutorSessions: {},
     };
-    await saveSubject(subject);
+    await saveSubject(ws, subject);
     res.status(201).json(subject);
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
@@ -79,7 +105,7 @@ subjectsRouter.post('/', async (req, res) => {
 });
 
 subjectsRouter.get('/:id', async (req, res) => {
-  const subject = await getSubject(paramStr(req.params.id));
+  const subject = await getSubject(getWorkspaceId(req), paramStr(req.params.id));
   if (!subject) {
     res.status(404).json({ error: 'Subject not found.' });
     return;
@@ -90,18 +116,19 @@ subjectsRouter.get('/:id', async (req, res) => {
 // Restore subject state to current serverless container if /tmp was cold-started
 subjectsRouter.put('/:id/sync', async (req, res) => {
   try {
+    const ws = getWorkspaceId(req);
     const id = paramStr(req.params.id);
     const incoming = req.body?.subject as SubjectWorkspace | undefined;
     if (!incoming || typeof incoming !== 'object' || incoming.id !== id || !incoming.name) {
       res.status(400).json({ error: 'Valid subject payload is required.' });
       return;
     }
-    const existing = await getSubject(id);
+    const existing = await getSubject(ws, id);
     if (existing) {
       res.json({ subject: existing });
       return;
     }
-    await saveSubject(incoming);
+    await saveSubject(ws, incoming);
     res.json({ subject: incoming });
   } catch (err) {
     res.status(500).json({ error: toUserFacingError(err) });
@@ -110,7 +137,7 @@ subjectsRouter.put('/:id/sync', async (req, res) => {
 
 subjectsRouter.delete('/:id', async (req, res) => {
   try {
-    await deleteSubject(paramStr(req.params.id));
+    await deleteSubject(getWorkspaceId(req), paramStr(req.params.id));
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
@@ -118,11 +145,12 @@ subjectsRouter.delete('/:id', async (req, res) => {
 });
 
 // Upload file(s) -> Gemini API handles ALL visual/PDF/OCR extraction
-subjectsRouter.post('/:id/materials/upload', upload.array('files', 10), async (req, res) => {
+subjectsRouter.post('/:id/materials/upload', ...aiGuard, upload.array('files', 10), async (req, res) => {
   req.setTimeout(0);
   res.setTimeout(0);
   try {
-    const subject = await getSubject(paramStr(req.params.id));
+    const ws = getWorkspaceId(req);
+    const subject = await getSubject(ws, paramStr(req.params.id));
     if (!subject) {
       res.status(404).json({ error: 'Subject not found.' });
       return;
@@ -138,7 +166,7 @@ subjectsRouter.post('/:id/materials/upload', upload.array('files', 10), async (r
     const notices: string[] = [];
     for (const file of files) {
       const materialId = uuid();
-      await saveUploadedFile(subject.id, materialId, file.originalname, file.buffer);
+      await saveUploadedFile(ws, subject.id, materialId, file.originalname, file.buffer);
       const extraction = await extractMaterialWithGemini({
         category,
         fileName: file.originalname,
@@ -168,7 +196,7 @@ subjectsRouter.post('/:id/materials/upload', upload.array('files', 10), async (r
       added.push(material);
     }
 
-    await saveSubject(subject);
+    await saveSubject(ws, subject);
     res.json({
       subject,
       addedCount: added.length,
@@ -183,12 +211,14 @@ subjectsRouter.post('/:id/materials/upload', upload.array('files', 10), async (r
 // Append an additional PDF chunk to an existing material (used for >3.2MB PDFs on serverless hosts)
 subjectsRouter.post(
   '/:id/materials/:materialId/append-upload',
+  ...aiGuard,
   upload.single('file'),
   async (req, res) => {
     req.setTimeout(0);
     res.setTimeout(0);
     try {
-      const subject = await getSubject(paramStr(req.params.id));
+      const ws = getWorkspaceId(req);
+      const subject = await getSubject(ws, paramStr(req.params.id));
       if (!subject) {
         res.status(404).json({ error: 'Subject not found.' });
         return;
@@ -236,7 +266,7 @@ subjectsRouter.post(
         examMetadata: prev.examMetadata || extraction.extractedStructure.examMetadata,
       };
 
-      await saveSubject(subject);
+      await saveSubject(ws, subject);
       res.json({ subject, materialId: material.id });
     } catch (err) {
       res.status(500).json({ error: toUserFacingError(err, 'Unable to process this file right now. Please try again.') });
@@ -245,9 +275,10 @@ subjectsRouter.post(
 );
 
 // Paste raw text -> Gemini API still handles structured extraction (topics/formulas/questions)
-subjectsRouter.post('/:id/materials/text', async (req, res) => {
+subjectsRouter.post('/:id/materials/text', ...aiGuard, async (req, res) => {
   try {
-    const subject = await getSubject(paramStr(req.params.id));
+    const ws = getWorkspaceId(req);
+    const subject = await getSubject(ws, paramStr(req.params.id));
     if (!subject) {
       res.status(404).json({ error: 'Subject not found.' });
       return;
@@ -301,7 +332,7 @@ subjectsRouter.post('/:id/materials/text', async (req, res) => {
       extractedStructure: extraction.extractedStructure,
     });
 
-    await saveSubject(subject);
+    await saveSubject(ws, subject);
     res.json({
       subject,
       materialId,
@@ -314,7 +345,8 @@ subjectsRouter.post('/:id/materials/text', async (req, res) => {
 
 subjectsRouter.patch('/:id/materials/:materialId', async (req, res) => {
   try {
-    const subject = await getSubject(paramStr(req.params.id));
+    const ws = getWorkspaceId(req);
+    const subject = await getSubject(ws, paramStr(req.params.id));
     if (!subject) {
       res.status(404).json({ error: 'Subject not found.' });
       return;
@@ -329,7 +361,7 @@ subjectsRouter.patch('/:id/materials/:materialId', async (req, res) => {
     if (nextCategory === 'syllabus' || nextCategory === 'notes' || nextCategory === 'past_paper') {
       material.category = nextCategory;
     }
-    await saveSubject(subject);
+    await saveSubject(ws, subject);
     res.json({ subject, material });
   } catch (err) {
     res.status(500).json({ error: toUserFacingError(err) });
@@ -338,14 +370,15 @@ subjectsRouter.patch('/:id/materials/:materialId', async (req, res) => {
 
 subjectsRouter.delete('/:id/materials/:materialId', async (req, res) => {
   try {
-    const subject = await getSubject(paramStr(req.params.id));
+    const ws = getWorkspaceId(req);
+    const subject = await getSubject(ws, paramStr(req.params.id));
     if (!subject) {
       res.status(404).json({ error: 'Subject not found.' });
       return;
     }
     const materialId = paramStr(req.params.materialId);
     subject.materials = subject.materials.filter((m) => m.id !== materialId);
-    await saveSubject(subject);
+    await saveSubject(ws, subject);
     res.json({ subject });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
@@ -353,11 +386,12 @@ subjectsRouter.delete('/:id/materials/:materialId', async (req, res) => {
 });
 
 // Re-extract an already-uploaded file (useful for large multi-page PDFs)
-subjectsRouter.post('/:id/materials/:materialId/re-extract', async (req, res) => {
+subjectsRouter.post('/:id/materials/:materialId/re-extract', ...aiGuard, async (req, res) => {
   req.setTimeout(0);
   res.setTimeout(0);
   try {
-    const subject = await getSubject(paramStr(req.params.id));
+    const ws = getWorkspaceId(req);
+    const subject = await getSubject(ws, paramStr(req.params.id));
     if (!subject) {
       res.status(404).json({ error: 'Subject not found.' });
       return;
@@ -368,10 +402,10 @@ subjectsRouter.post('/:id/materials/:materialId/re-extract', async (req, res) =>
       res.status(404).json({ error: 'Material not found.' });
       return;
     }
-    const buffer = await readUploadedFile(subject.id, material.id);
+    const buffer = await readUploadedFile(ws, subject.id, material.id);
     if (!buffer) {
       res.status(404).json({
-        error: 'Original binary file not found on disk (pasted text cannot be re-extracted from PDF).',
+        error: 'Original binary file not found on disk (pasted text or serverless instance recycled).',
       });
       return;
     }
@@ -387,7 +421,7 @@ subjectsRouter.post('/:id/materials/:materialId/re-extract', async (req, res) =>
     material.extractedStructure = extraction.extractedStructure;
     material.uploadedAt = new Date().toISOString();
 
-    await saveSubject(subject);
+    await saveSubject(ws, subject);
     res.json({ subject, material });
   } catch (err) {
     res.status(500).json({ error: toUserFacingError(err, 'Unable to extract this file right now. Please try again.') });
@@ -395,15 +429,16 @@ subjectsRouter.post('/:id/materials/:materialId/re-extract', async (req, res) =>
 });
 
 // OpenAI: Syllabus vs Notes Coverage Analysis
-subjectsRouter.post('/:id/analyze-coverage', async (req, res) => {
+subjectsRouter.post('/:id/analyze-coverage', ...aiGuard, async (req, res) => {
   try {
-    const subject = await getSubject(paramStr(req.params.id));
+    const ws = getWorkspaceId(req);
+    const subject = await getSubject(ws, paramStr(req.params.id));
     if (!subject) {
       res.status(404).json({ error: 'Subject not found.' });
       return;
     }
     subject.syllabusTopics = await analyzeSyllabusCoverageWithOpenAI(subject);
-    await saveSubject(subject);
+    await saveSubject(ws, subject);
     res.json({ subject });
   } catch (err) {
     res.status(500).json({ error: toUserFacingError(err) });
@@ -413,7 +448,8 @@ subjectsRouter.post('/:id/analyze-coverage', async (req, res) => {
 // Toggle student mastery checkbox on a syllabus topic
 subjectsRouter.patch('/:id/topics/:topicId', async (req, res) => {
   try {
-    const subject = await getSubject(paramStr(req.params.id));
+    const ws = getWorkspaceId(req);
+    const subject = await getSubject(ws, paramStr(req.params.id));
     if (!subject) {
       res.status(404).json({ error: 'Subject not found.' });
       return;
@@ -427,7 +463,7 @@ subjectsRouter.patch('/:id/topics/:topicId', async (req, res) => {
     if (typeof req.body?.userMastered === 'boolean') {
       topic.userMastered = req.body.userMastered;
     }
-    await saveSubject(subject);
+    await saveSubject(ws, subject);
     res.json({ subject });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
@@ -435,15 +471,16 @@ subjectsRouter.patch('/:id/topics/:topicId', async (req, res) => {
 });
 
 // OpenAI: Consolidate & Explain Formula Sheet
-subjectsRouter.post('/:id/formulas/generate', async (req, res) => {
+subjectsRouter.post('/:id/formulas/generate', ...aiGuard, async (req, res) => {
   try {
-    const subject = await getSubject(paramStr(req.params.id));
+    const ws = getWorkspaceId(req);
+    const subject = await getSubject(ws, paramStr(req.params.id));
     if (!subject) {
       res.status(404).json({ error: 'Subject not found.' });
       return;
     }
     subject.formulas = await consolidateFormulasWithOpenAI(subject);
-    await saveSubject(subject);
+    await saveSubject(ws, subject);
     res.json({ subject });
   } catch (err) {
     res.status(500).json({ error: toUserFacingError(err) });
@@ -451,9 +488,10 @@ subjectsRouter.post('/:id/formulas/generate', async (req, res) => {
 });
 
 // OpenAI: Generate Flashcards
-subjectsRouter.post('/:id/flashcards/generate', async (req, res) => {
+subjectsRouter.post('/:id/flashcards/generate', ...aiGuard, async (req, res) => {
   try {
-    const subject = await getSubject(paramStr(req.params.id));
+    const ws = getWorkspaceId(req);
+    const subject = await getSubject(ws, paramStr(req.params.id));
     if (!subject) {
       res.status(404).json({ error: 'Subject not found.' });
       return;
@@ -465,7 +503,7 @@ subjectsRouter.post('/:id/flashcards/generate', async (req, res) => {
 
     const cards = await generateFlashcardsWithOpenAI({ subject, topics, count, focusMode });
     subject.flashcards = replaceExisting ? cards : [...cards, ...subject.flashcards];
-    await saveSubject(subject);
+    await saveSubject(ws, subject);
     res.json({ subject });
   } catch (err) {
     res.status(500).json({ error: toUserFacingError(err) });
@@ -474,7 +512,8 @@ subjectsRouter.post('/:id/flashcards/generate', async (req, res) => {
 
 subjectsRouter.patch('/:id/flashcards/:cardId', async (req, res) => {
   try {
-    const subject = await getSubject(paramStr(req.params.id));
+    const ws = getWorkspaceId(req);
+    const subject = await getSubject(ws, paramStr(req.params.id));
     if (!subject) {
       res.status(404).json({ error: 'Subject not found.' });
       return;
@@ -490,7 +529,7 @@ subjectsRouter.patch('/:id/flashcards/:cardId', async (req, res) => {
       card.reviewCount += 1;
       card.lastReviewedAt = new Date().toISOString();
     }
-    await saveSubject(subject);
+    await saveSubject(ws, subject);
     res.json({ subject });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
@@ -498,9 +537,10 @@ subjectsRouter.patch('/:id/flashcards/:cardId', async (req, res) => {
 });
 
 // OpenAI: Generate Custom Test
-subjectsRouter.post('/:id/tests/generate', async (req, res) => {
+subjectsRouter.post('/:id/tests/generate', ...aiGuard, async (req, res) => {
   try {
-    const subject = await getSubject(paramStr(req.params.id));
+    const ws = getWorkspaceId(req);
+    const subject = await getSubject(ws, paramStr(req.params.id));
     if (!subject) {
       res.status(404).json({ error: 'Subject not found.' });
       return;
@@ -525,7 +565,7 @@ subjectsRouter.post('/:id/tests/generate', async (req, res) => {
     });
 
     subject.tests.unshift(test);
-    await saveSubject(subject);
+    await saveSubject(ws, subject);
     res.json({ subject, test });
   } catch (err) {
     res.status(500).json({ error: toUserFacingError(err) });
@@ -533,9 +573,10 @@ subjectsRouter.post('/:id/tests/generate', async (req, res) => {
 });
 
 // OpenAI: Grade Custom Test
-subjectsRouter.post('/:id/tests/:testId/grade', async (req, res) => {
+subjectsRouter.post('/:id/tests/:testId/grade', ...aiGuard, async (req, res) => {
   try {
-    const subject = await getSubject(paramStr(req.params.id));
+    const ws = getWorkspaceId(req);
+    const subject = await getSubject(ws, paramStr(req.params.id));
     if (!subject) {
       res.status(404).json({ error: 'Subject not found.' });
       return;
@@ -548,7 +589,7 @@ subjectsRouter.post('/:id/tests/:testId/grade', async (req, res) => {
     }
     const answers = (req.body?.answers || {}) as Record<string, string>;
     test.lastAttempt = await gradeCustomTestWithOpenAI({ test, answers });
-    await saveSubject(subject);
+    await saveSubject(ws, subject);
     res.json({ subject, test });
   } catch (err) {
     res.status(500).json({ error: toUserFacingError(err) });
@@ -556,15 +597,16 @@ subjectsRouter.post('/:id/tests/:testId/grade', async (req, res) => {
 });
 
 // OpenAI: Past Year Paper Pattern Analysis & Question Prediction
-subjectsRouter.post('/:id/past-papers/analyze', async (req, res) => {
+subjectsRouter.post('/:id/past-papers/analyze', ...aiGuard, async (req, res) => {
   try {
-    const subject = await getSubject(paramStr(req.params.id));
+    const ws = getWorkspaceId(req);
+    const subject = await getSubject(ws, paramStr(req.params.id));
     if (!subject) {
       res.status(404).json({ error: 'Subject not found.' });
       return;
     }
     subject.pastPaperAnalysis = await analyzePastPapersWithOpenAI(subject);
-    await saveSubject(subject);
+    await saveSubject(ws, subject);
     res.json({ subject });
   } catch (err) {
     res.status(500).json({ error: toUserFacingError(err) });
@@ -572,9 +614,10 @@ subjectsRouter.post('/:id/past-papers/analyze', async (req, res) => {
 });
 
 // OpenAI: Step-by-Step Interactive Tutor
-subjectsRouter.post('/:id/tutor', async (req, res) => {
+subjectsRouter.post('/:id/tutor', ...aiGuard, async (req, res) => {
   try {
-    const subject = await getSubject(paramStr(req.params.id));
+    const ws = getWorkspaceId(req);
+    const subject = await getSubject(ws, paramStr(req.params.id));
     if (!subject) {
       res.status(404).json({ error: 'Subject not found.' });
       return;
@@ -596,7 +639,7 @@ subjectsRouter.post('/:id/tutor', async (req, res) => {
     });
 
     subject.tutorSessions[topicId] = updatedSession;
-    await saveSubject(subject);
+    await saveSubject(ws, subject);
     res.json({ subject, session: updatedSession });
   } catch (err) {
     res.status(500).json({ error: toUserFacingError(err) });
@@ -604,9 +647,10 @@ subjectsRouter.post('/:id/tutor', async (req, res) => {
 });
 
 // Generate structured study notes (with subtopics, formulas, figures, examples)
-subjectsRouter.post('/:id/notes/generate', async (req, res) => {
+subjectsRouter.post('/:id/notes/generate', ...aiGuard, async (req, res) => {
   try {
-    const subject = await getSubject(paramStr(req.params.id));
+    const ws = getWorkspaceId(req);
+    const subject = await getSubject(ws, paramStr(req.params.id));
     if (!subject) {
       res.status(404).json({ error: 'Subject not found.' });
       return;
@@ -626,7 +670,7 @@ subjectsRouter.post('/:id/notes/generate', async (req, res) => {
 
     if (!subject.topicNotes) subject.topicNotes = {};
     subject.topicNotes[topicId] = notes;
-    await saveSubject(subject);
+    await saveSubject(ws, subject);
     res.json({ subject, notes });
   } catch (err) {
     res.status(500).json({ error: toUserFacingError(err) });
@@ -634,9 +678,10 @@ subjectsRouter.post('/:id/notes/generate', async (req, res) => {
 });
 
 // Ask a follow-up question anchored to a topic or specific subtopic/snippet in the notes
-subjectsRouter.post('/:id/notes/followup', async (req, res) => {
+subjectsRouter.post('/:id/notes/followup', ...aiGuard, async (req, res) => {
   try {
-    const subject = await getSubject(paramStr(req.params.id));
+    const ws = getWorkspaceId(req);
+    const subject = await getSubject(ws, paramStr(req.params.id));
     if (!subject) {
       res.status(404).json({ error: 'Subject not found.' });
       return;
@@ -676,7 +721,7 @@ subjectsRouter.post('/:id/notes/followup', async (req, res) => {
       notes.generalFollowUps.push(followUp);
     }
 
-    await saveSubject(subject);
+    await saveSubject(ws, subject);
     res.json({ subject, notes, followUp });
   } catch (err) {
     res.status(500).json({ error: toUserFacingError(err) });

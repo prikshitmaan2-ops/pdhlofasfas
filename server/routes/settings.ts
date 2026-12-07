@@ -2,7 +2,13 @@ import { Router } from 'express';
 import { GenerationProvider } from '../../shared/types.js';
 import { testGeminiConnection } from '../ai/geminiExtractor.js';
 import { testOpenAIConnection } from '../ai/openaiProcessor.js';
-import { getPublicSettings, saveSettings } from '../storage.js';
+import { rateLimit } from '../middleware/requestContext.js';
+import {
+  getPublicSettings,
+  hasValidAdminToken,
+  isSettingsLocked,
+  saveSettings,
+} from '../storage.js';
 
 const VALID_PROVIDERS: GenerationProvider[] = ['gemini', 'groq', 'openrouter', 'ollama', 'openai'];
 
@@ -19,6 +25,16 @@ settingsRouter.get('/', async (_req, res) => {
 
 settingsRouter.post('/', async (req, res) => {
   try {
+    const adminHeader = req.headers['x-admin-token'];
+    const token = Array.isArray(adminHeader) ? adminHeader[0] : adminHeader;
+    if (isSettingsLocked() && !hasValidAdminToken(token)) {
+      res.status(403).json({
+        error:
+          'Settings are locked on this deployment so guests cannot modify server API keys.',
+      });
+      return;
+    }
+
     const {
       geminiApiKey,
       geminiModel,
@@ -46,24 +62,33 @@ settingsRouter.post('/', async (req, res) => {
   }
 });
 
-settingsRouter.post('/test', async (_req, res) => {
-  const [gemini, generation] = await Promise.allSettled([
-    testGeminiConnection(),
-    testOpenAIConnection(),
-  ]);
-  res.json({
-    gemini:
-      gemini.status === 'fulfilled'
-        ? gemini.value
-        : { ok: false, model: '', message: (gemini.reason as Error)?.message || 'Gemini failed' },
-    generation:
-      generation.status === 'fulfilled'
-        ? generation.value
-        : {
-            ok: false,
-            provider: '',
-            model: '',
-            message: (generation.reason as Error)?.message || 'Generation engine failed',
-          },
-  });
-});
+settingsRouter.post(
+  '/test',
+  rateLimit({
+    bucket: 'settings_test',
+    maxRequests: 5,
+    windowSeconds: 60,
+    message: 'Too many connection test requests.',
+  }),
+  async (_req, res) => {
+    const [gemini, generation] = await Promise.allSettled([
+      testGeminiConnection(),
+      testOpenAIConnection(),
+    ]);
+    res.json({
+      gemini:
+        gemini.status === 'fulfilled'
+          ? gemini.value
+          : { ok: false, model: '', message: (gemini.reason as Error)?.message || 'Gemini failed' },
+      generation:
+        generation.status === 'fulfilled'
+          ? generation.value
+          : {
+              ok: false,
+              provider: '',
+              model: '',
+              message: (generation.reason as Error)?.message || 'Generation engine failed',
+            },
+    });
+  }
+);

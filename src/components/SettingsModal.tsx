@@ -62,6 +62,8 @@ export function SettingsModal({ settings, onClose, onUpdated }: Props) {
 
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [adminToken, setAdminToken] = useState('');
+  const [unlockAdmin, setUnlockAdmin] = useState(false);
   const [error, setError] = useState('');
   const [testResult, setTestResult] = useState<{
     gemini: { ok: boolean; model: string; message: string };
@@ -78,18 +80,23 @@ export function SettingsModal({ settings, onClose, onUpdated }: Props) {
     setGenerationApiKey('');
   }
 
+  const isLocked = Boolean(settings.settingsLocked && !unlockAdmin);
+
   async function handleSave() {
     setSaving(true);
     setError('');
     try {
-      const updated = await api.saveSettings({
-        ...(geminiApiKey.trim() ? { geminiApiKey } : {}),
-        geminiModel,
-        generationProvider,
-        ...(generationApiKey.trim() ? { generationApiKey } : {}),
-        generationModel,
-        generationBaseUrl,
-      });
+      const updated = await api.saveSettings(
+        {
+          ...(geminiApiKey.trim() ? { geminiApiKey } : {}),
+          geminiModel,
+          generationProvider,
+          ...(generationApiKey.trim() ? { generationApiKey } : {}),
+          generationModel,
+          generationBaseUrl,
+        },
+        adminToken.trim() || undefined
+      );
       onUpdated(updated);
       setGeminiApiKey('');
       setGenerationApiKey('');
@@ -152,20 +159,59 @@ export function SettingsModal({ settings, onClose, onUpdated }: Props) {
             </span>
           </div>
           <p className="muted" style={{ margin: 0, fontSize: '0.875rem' }}>
-            Saved locally in <code>data/settings.json</code>. Automatic fallback switches to healthy models if a primary model fails.
+            {settings.settingsLocked
+              ? 'Server-managed AI configuration. Guests share the host API pool with per-workspace rate limiting.'
+              : 'Saved locally in data/settings.json. Automatic fallback switches to healthy models if a primary model fails.'}
           </p>
         </div>
 
-        <div className="q">
-          <div className="q-head">
-            <div className="q-title">
-              <span className="q-num">1.</span>
-              <span className="q-label">Extraction &amp; Vision — Gemini API</span>
+        {isLocked ? (
+          <div className="q">
+            <div className="q-head">
+              <div className="q-title">
+                <span className="q-num">1.</span>
+                <span className="q-label">Host configuration</span>
+              </div>
+              <span className="mark-tag">Protected</span>
             </div>
-            <span className="q-meta">
-              {settings.hasGeminiKey ? `Saved (${settings.geminiKeyPreview})` : 'Not set'}
-            </span>
+            <p style={{ margin: '0 0 12px', fontSize: '0.9375rem' }}>
+              API keys are locked on this hosted deployment so visitors cannot view or modify shared keys.
+            </p>
+            <button
+              type="button"
+              className="link-btn"
+              onClick={() => setUnlockAdmin(true)}
+            >
+              I am the host admin (unlock editing)
+            </button>
           </div>
+        ) : (
+          <>
+            {settings.settingsLocked && (
+              <div className="q">
+                <label className="q-meta" htmlFor="admin-token-input" style={{ display: 'block', marginBottom: '4px' }}>
+                  Admin Token (SETTINGS_ADMIN_TOKEN)
+                </label>
+                <input
+                  id="admin-token-input"
+                  type="password"
+                  className="line"
+                  placeholder="Enter admin token to save changes"
+                  value={adminToken}
+                  onChange={(e) => setAdminToken(e.target.value)}
+                />
+              </div>
+            )}
+            <div className="q">
+              <div className="q-head">
+                <div className="q-title">
+                  <span className="q-num">1.</span>
+                  <span className="q-label">Extraction &amp; Vision — Gemini API</span>
+                </div>
+                <span className="q-meta">
+                  {settings.hasGeminiKey ? `Saved (${settings.geminiKeyPreview})` : 'Not set'}
+                </span>
+              </div>
 
           <div style={{ marginBottom: '0.9rem' }}>
             <label className="q-meta" htmlFor="gemini-key-input" style={{ display: 'block', marginBottom: '0.25rem' }}>
@@ -279,6 +325,8 @@ export function SettingsModal({ settings, onClose, onUpdated }: Props) {
             </div>
           )}
         </div>
+          </>
+        )}
 
         {error && (
           <div className="err-strip" style={{ marginTop: '1rem', marginBottom: 0 }}>
@@ -310,9 +358,11 @@ export function SettingsModal({ settings, onClose, onUpdated }: Props) {
           <button type="button" className="btn-ghost" onClick={handleTest} disabled={testing}>
             {testing ? 'Testing...' : 'Test connections'}
           </button>
-          <button type="button" className="btn-row-primary" onClick={handleSave} disabled={saving}>
-            {saving ? 'Saving...' : 'Save settings'}
-          </button>
+          {!isLocked && (
+            <button type="button" className="btn-row-primary" onClick={handleSave} disabled={saving}>
+              {saving ? 'Saving...' : 'Save settings'}
+            </button>
+          )}
         </div>
       </div>
     </div>

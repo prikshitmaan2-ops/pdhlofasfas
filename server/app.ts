@@ -5,6 +5,7 @@ import dns from 'node:dns';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { attachWorkspace } from './middleware/requestContext.js';
 import { settingsRouter } from './routes/settings.js';
 import { subjectsRouter } from './routes/subjects.js';
 import { getStorageMode } from './storage.js';
@@ -16,9 +17,16 @@ net.setDefaultAutoSelectFamily(false);
 dotenv.config();
 
 export const app = express();
+app.set('trust proxy', 1);
 
-app.use(cors());
+app.use(
+  cors({
+    origin: true,
+    allowedHeaders: ['Content-Type', 'X-Workspace-Id', 'X-Admin-Token'],
+  })
+);
 app.use(express.json({ limit: '15mb' }));
+app.use('/api', attachWorkspace);
 
 app.get('/api/health', (_req, res) => {
   res.json({

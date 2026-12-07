@@ -4,24 +4,72 @@ import {
   MaterialCategory,
   NotesFollowUp,
   PublicAppSettings,
+  SubjectSummary,
   SubjectWorkspace,
   TestQuestionType,
   TopicStudyNotes,
   TutorSession,
 } from '../shared/types';
 
-const SUBJECT_CACHE_KEY = 'studycopilot:subjects_cache_v1';
+const WORKSPACE_ID_KEY = 'studycopilot:workspace_id_v1';
 const subjectCache = new Map<string, SubjectWorkspace>();
+
+function generateFallbackUuid(): string {
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+export function getWorkspaceId(): string {
+  if (typeof window === 'undefined') return 'default-local';
+  try {
+    const existing = window.localStorage.getItem(WORKSPACE_ID_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) return existing;
+    const fresh =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : generateFallbackUuid();
+    window.localStorage.setItem(WORKSPACE_ID_KEY, fresh);
+    return fresh;
+  } catch {
+    return 'default-local';
+  }
+}
+
+function getCacheStorageKey(): string {
+  return `studycopilot:subjects_cache_v2:${getWorkspaceId()}`;
+}
+
+export function toSubjectSummary(subject: SubjectWorkspace): SubjectSummary {
+  return {
+    id: subject.id,
+    name: subject.name,
+    description: subject.description,
+    createdAt: subject.createdAt,
+    updatedAt: subject.updatedAt,
+    counts: {
+      materials: subject.materials.length,
+      syllabusTopics: subject.syllabusTopics.length,
+      topicNotes: Object.keys(subject.topicNotes || {}).length,
+      formulas: subject.formulas.length,
+      flashcards: subject.flashcards.length,
+      tests: subject.tests.length,
+      hasPastPaperAnalysis: Boolean(subject.pastPaperAnalysis),
+    },
+  };
+}
 
 function loadCacheFromStorage() {
   if (subjectCache.size > 0 || typeof window === 'undefined') return;
   try {
-    const raw = window.localStorage.getItem(SUBJECT_CACHE_KEY);
+    const raw = window.localStorage.getItem(getCacheStorageKey());
     if (!raw) return;
     const list = JSON.parse(raw) as SubjectWorkspace[];
     if (Array.isArray(list)) {
       for (const s of list) {
-        if (s?.id) subjectCache.set(s.id, s);
+        if (s?.id && Array.isArray(s.materials)) subjectCache.set(s.id, s);
       }
     }
   } catch {
@@ -31,11 +79,14 @@ function loadCacheFromStorage() {
 
 export function rememberSubjects(list: SubjectWorkspace[]) {
   for (const s of list) {
-    if (s?.id) subjectCache.set(s.id, s);
+    if (s?.id && Array.isArray(s.materials)) subjectCache.set(s.id, s);
   }
   if (typeof window !== 'undefined') {
     try {
-      window.localStorage.setItem(SUBJECT_CACHE_KEY, JSON.stringify(Array.from(subjectCache.values())));
+      window.localStorage.setItem(
+        getCacheStorageKey(),
+        JSON.stringify(Array.from(subjectCache.values()))
+      );
     } catch {
       // ignore localStorage quota overflow on very large textbooks
     }
@@ -46,7 +97,10 @@ export function forgetSubject(id: string) {
   subjectCache.delete(id);
   if (typeof window !== 'undefined') {
     try {
-      window.localStorage.setItem(SUBJECT_CACHE_KEY, JSON.stringify(Array.from(subjectCache.values())));
+      window.localStorage.setItem(
+        getCacheStorageKey(),
+        JSON.stringify(Array.from(subjectCache.values()))
+      );
     } catch {
       // ignore
     }
@@ -58,11 +112,14 @@ export function getCachedSubjects(): SubjectWorkspace[] {
   return Array.from(subjectCache.values());
 }
 
-async function syncSubjectToServer(subject: SubjectWorkspace): Promise<boolean> {
+export async function syncSubjectToServer(subject: SubjectWorkspace): Promise<boolean> {
   try {
     const res = await fetch(`/api/subjects/${subject.id}/sync`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Workspace-Id': getWorkspaceId(),
+      },
       body: JSON.stringify({ subject }),
     });
     return res.ok;
@@ -73,15 +130,19 @@ async function syncSubjectToServer(subject: SubjectWorkspace): Promise<boolean> 
 
 async function request<T>(url: string, options?: RequestInit, allowSyncRetry = true): Promise<T> {
   loadCacheFromStorage();
-  let res = await fetch(url, options);
+  const headers = new Headers(options?.headers);
+  if (!headers.has('X-Workspace-Id')) {
+    headers.set('X-Workspace-Id', getWorkspaceId());
+  }
+  let res = await fetch(url, { ...options, headers });
 
   // Transparently restore ephemeral serverless /tmp state on Vercel if container recycled
   if (res.status === 404 && allowSyncRetry) {
-    const match = url.match(/^\/api\/subjects\/([^/]+)\//);
+    const match = url.match(/^\/api\/subjects\/([^/]+)(?:\/|$)/);
     const subjectId = match?.[1];
     const cached = subjectId ? subjectCache.get(subjectId) : undefined;
     if (cached && (await syncSubjectToServer(cached))) {
-      res = await fetch(url, options);
+      res = await fetch(url, { ...options, headers });
     }
   }
 
@@ -89,6 +150,9 @@ async function request<T>(url: string, options?: RequestInit, allowSyncRetry = t
   if (!res.ok) {
     const serverMsg = (data as { error?: string }).error;
     if (serverMsg) throw new Error(serverMsg);
+    if (res.status === 429) {
+      throw new Error('Too many requests right now. Please wait a few seconds and try again.');
+    }
     if (res.status === 413) {
       throw new Error('This file is too large for a single upload. Please split it or upload as text.');
     }
@@ -98,13 +162,11 @@ async function request<T>(url: string, options?: RequestInit, allowSyncRetry = t
     throw new Error('Something went wrong while contacting the server. Please try again.');
   }
   const typed = data as T;
-  if (typed && typeof typed === 'object') {
+  if (typed && typeof typed === 'object' && !Array.isArray(typed)) {
     const obj = typed as Record<string, unknown>;
-    if (Array.isArray(typed)) {
-      if (url === '/api/subjects') rememberSubjects(typed as unknown as SubjectWorkspace[]);
-    } else if (obj.subject && typeof obj.subject === 'object') {
+    if (obj.subject && typeof obj.subject === 'object') {
       rememberSubjects([obj.subject as SubjectWorkspace]);
-    } else if (url === '/api/subjects' && obj.id) {
+    } else if (url.startsWith('/api/subjects/') && obj.id && Array.isArray(obj.materials)) {
       rememberSubjects([typed as unknown as SubjectWorkspace]);
     }
   }
@@ -185,17 +247,23 @@ async function renderPdfPageAsJpegBlob(
 
 export const api = {
   getSettings: () => request<PublicAppSettings>('/api/settings'),
-  saveSettings: (payload: {
-    geminiApiKey?: string;
-    geminiModel?: string;
-    generationProvider?: GenerationProvider;
-    generationApiKey?: string;
-    generationModel?: string;
-    generationBaseUrl?: string;
-  }) =>
+  saveSettings: (
+    payload: {
+      geminiApiKey?: string;
+      geminiModel?: string;
+      generationProvider?: GenerationProvider;
+      generationApiKey?: string;
+      generationModel?: string;
+      generationBaseUrl?: string;
+    },
+    adminToken?: string
+  ) =>
     request<PublicAppSettings>('/api/settings', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(adminToken ? { 'X-Admin-Token': adminToken } : {}),
+      },
       body: JSON.stringify(payload),
     }),
   testConnections: () =>
@@ -204,7 +272,8 @@ export const api = {
       generation: { ok: boolean; provider: string; model: string; message: string };
     }>('/api/settings/test', { method: 'POST' }),
 
-  listSubjects: () => request<SubjectWorkspace[]>('/api/subjects'),
+  listSubjects: () => request<SubjectSummary[]>('/api/subjects'),
+  getSubject: (id: string) => request<SubjectWorkspace>(`/api/subjects/${id}`),
   createSubject: (name: string, description: string) =>
     request<SubjectWorkspace>('/api/subjects', {
       method: 'POST',
